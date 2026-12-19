@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VisionAgent</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/app.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><strong>VisionAgent</strong><button id="collapse" type="button" aria-label="折叠或展开侧栏" title="折叠侧栏"></button></div>
+  <button id="newChat" class="new-chat" type="button" title="新建会话"><b>新建会话</b></button>
+  <label class="search"><span class="sr">搜索会话</span><input type="search" id="search" placeholder="搜索会话"></label>
+  <nav id="history" aria-label="历史会话"></nav>
+  <div class="sidebar-bottom"><button data-page="skills"><b>技能管理</b></button><button data-page="settings"><b>设置</b></button></div>
+</aside>
+<main>
+  <header><button id="back" type="button" class="quiet" hidden>返回智能助手</button><div id="title">智能助手</div><button id="chatMenu" class="quiet" type="button" aria-label="会话操作" hidden></button></header>
+  <div id="notice" role="status" hidden></div>
+  <section id="assistant" class="page assistant">
+    <div id="dropHint" role="status" hidden><span>松开添加附件</span></div>
+    <div class="dialog-area" id="conversation">
+      <div class="welcome" id="welcome"><h1>今天想完成什么任务？</h1></div>
+      <div id="messages" class="messages" aria-live="polite"></div>
+    </div>
+    <form id="composer" class="composer">
+      <label class="sr" for="prompt">任务描述</label>
+      <textarea id="prompt" rows="2" maxlength="1800" placeholder="提问，或描述你想完成的任务"></textarea>
+      <div id="attachments" class="attachments"></div>
+      <div class="composer-tools">
+        <details class="attachment-menu" id="attachMenu"><summary aria-label="添加文件、文件夹或窗口" title="添加附件"></summary><div class="menu stack">
+        <label class="button quiet" title="添加图片及文件">添加文件<input id="upload" type="file" multiple hidden></label>
+        <button id="folder" type="button" class="quiet">选择文件夹</button>
+        <button id="window" type="button" class="quiet">授权窗口</button>
+        </div></details>
+        <label class="sr" for="model">选择主模型</label><select id="model"><option value="">自动</option></select>
+        <div class="spacer"></div><button id="stop" type="button" class="quiet" hidden>停止</button><button id="send" class="primary" type="submit">发送</button>
+      </div>
+    </form>
+  </section>
+  <section id="skills" class="page secondary" hidden>
+    <div class="page-title"><h1>技能管理</h1><p>助手会按任务选择已启用的技能。</p></div>
+    <input type="search" id="skillSearch" placeholder="搜索技能" aria-label="搜索技能">
+    <button type="button" id="createSkill">创建技能</button>
+    <div id="skillList" class="stack"></div>
+  </section>
+  <section id="settings" class="page secondary" hidden>
+    <div class="page-title"><h1>设置</h1></div>
+    <nav id="settingsNav" class="bar wrap" aria-label="设置分组"></nav>
+    <div class="settings-grid" id="modelsSection"><form id="textForm" class="stack group"></form><form id="visionForm" class="stack group"></form><form id="codingForm" class="stack group"></form><form id="ocrForm" class="stack group"></form></div>
+    <form id="modelGrants" class="group stack"></form>
+    <section class="group stack" id="accessSection"><h2>授权与会话</h2><p id="settingsScope"></p>
+      <div class="bar wrap"><button id="settingsFolder">选择文件夹</button><button id="clearScope">解除目录授权</button><button id="settingsWindow">管理窗口授权</button></div>
+      <p>会话和执行记录保存在本机。删除会话会清除对话内容，已生成的文件及撤销记录会保留。</p><button id="clearHistory" class="danger">清空会话历史</button></section>
+    <details id="advanced"><summary>高级设置</summary><div class="options stack">
+      <form id="limits" class="group stack"><h2>任务和资源限制</h2><div id="limitFields" class="settings-grid"></div><label class="check"><input id="replan" type="checkbox"> 文件变化时重新规划</label><button class="primary" type="submit">保存限制</button></form>
+      <section class="group stack"><h2>安全与工具</h2><div class="bar wrap"><button id="emergency" class="danger">紧急停止全部任务</button><button id="loadAudit">查看安全事件</button></div><div id="audit"></div><details><summary>工具权限</summary><div id="toolList" class="stack options"></div></details></section>
+      <section class="group stack"><h2>运行环境</h2><button id="loadSystem">刷新资源用量</button><p id="systemStats"></p></section>
+      <section class="group stack"><h2>评测与对照</h2><div class="bar wrap"><label class="check"><input id="evaluateGui" type="checkbox"> 包含测试窗口</label><label class="check"><input id="evaluateModels" type="checkbox"> 对照本地模型</label><button id="runEvaluation">运行评测</button><button id="loadEvaluation">刷新报告</button></div><p id="evaluationStatus"></p><div id="metrics"></div></section>
+    </div></details>
+  </section>
+</main>
+<dialog id="dialog"><form method="dialog" class="stack"><h2 id="dialogTitle"></h2><p id="dialogText"></p><div id="dialogPreview"></div><input id="dialogInput" maxlength="300" hidden><div id="dialogActions" class="bar wrap"></div><button value="cancel">关闭</button></form></dialog>
+</body>
+</html>
