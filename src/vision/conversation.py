@@ -48,6 +48,7 @@ def matches(pattern,text):
 
 WORD_CREATE = re.compile(r"^\s*(?:(?:请|帮我|为我)\s*)*(?:创建|新建|生成|制作)(?:一个|一份|个)?\s*(?:空白的?\s*)?(?:word|docx)\s*(?:文档|文件)?(?:\s*[:：，,]\s*(.*))?\s*[。.!！]?$",re.I|re.S)
 WORD_FOLLOWUP = re.compile(r"^\s*(?:请\s*)?继续(?:创建|生成|做|导出)(?:\s*(?:word|docx)\s*(?:文档|文件)?)?\s*[。.!！]?$",re.I)
+DOCUMENT_FOLLOWUP = re.compile(r"(?:请|帮我|给我)?\s*(?:生成|导出)(?:一个|一份|个)?\s*文档[。！!]?")
 SUMMARY = r"总结|摘要|概括|概述|归纳|综述|汇总|提炼|summari[sz]|summary"
 WORD_FORMAT = r"(?<![a-z0-9_])(?:word|woed|docx)(?![a-z0-9_])"
 PREVIOUS_DOCUMENTS = r"上面|上述|上文|之前|先前|刚才|上一|已读|阅读完|读完|这些|前面|我发[的过]|已发送|已上传|previous|above"
@@ -148,9 +149,18 @@ class Conversation:
         task_ids = [turn["task_id"] for turn in chat["turns"] if turn.get("task_id")]
         linked = self.agent.store.linked_tasks(task_ids)
         for turn in chat["turns"]:
+            if self.retryable_answer(turn):
+                turn["retryable_answer"] = True
             if task := linked.get(turn.get("task_id")):
                 turn["task"] = public_task(task)
         return chat
+
+    @staticmethod
+    def retryable_answer(turn):
+        return bool(turn["status"]=="error" and turn.get("route")=="直接回答"
+                    and not (turn.get("files") or turn.get("skill_progress") or turn.get("task_id"))
+                    and (turn.get("failure",{}).get("code")=="timeout" or
+                         turn.get("models") and turn["models"][-1].get("error_code")=="timeout"))
 
     def send(self,cid,message,*,regenerate_from=None):
         with self.agent.lock:
@@ -193,12 +203,20 @@ class Conversation:
     def respond(self,chat,turn,message,stop,direct=False):
         try:
             self.respond_once(chat,turn,message,stop,direct)
+        except Halt:
+            turn.update(status="stopped",answer="已停止当前请求。")
         except Exception as error:
             stage = "技能开发或调用" if turn.get("skill_progress") else "请求处理"
             if turn.get("routing"):
                 stage = "任务规划"
             failure = {"stage":stage,"type":type(error).__name__,"file_count":len(turn["files"]),
                        "output_chars":len(turn.get("answer","")),"reason":public_error(error)}
+            if isinstance(error,ModelError) and getattr(error,"code",None)=="timeout":
+                failure["code"] = "timeout"
+                if turn.get("models"):
+                    failure["phase"] = turn["models"][-1].get("timeout_phase")
+                if turn.get("answer"):
+                    turn["partial_answer"] = turn["answer"]
             turn.update(status="error",answer=f"{stage} · {failure['reason']}",failure=failure)
             self.agent.store.event(None,"conversation_error",json.dumps(failure,ensure_ascii=False))
         finally:
@@ -438,6 +456,22 @@ class Conversation:
                     break
         turn["scope"] = chat["scope"]
         actions = [] if direct else select(prompt,files,message.window_session)[0]
+        answer_body = ""
+        if (not direct and not actions and not files and not message.window_session
+                and DOCUMENT_FOLLOWUP.fullmatch(prompt)):
+            # A bare follow-up has no file inputs to retrieve. Never scan the workspace
+            # or treat a failed, partial or cross-workspace reply as document content.
+            prior = chat["turns"][-1] if chat["turns"] else {}
+            if (prior.get("status")=="answered" and prior.get("scope")==chat["scope"]
+                    and prior.get("model") and not prior.get("files") and not prior.get("skill_progress")):
+                answer_body = prior.get("answer","")
+            if not answer_body.strip():
+                turn.update(status="answered",answer="请指定要写入的内容或添加来源文件，例如「总结附件并生成 Word 报告」。")
+                return
+            if len(answer_body)>documents.WORD_BODY_LIMIT:
+                turn.update(status="answered",answer=f"上条回答超过直接写入的 {documents.WORD_BODY_LIMIT} 字符上限，请先指定要写入的段落。")
+                return
+            actions = ["create_word"]
         if resume_word:
             endings = {PureWindowsPath(name).suffix.lower() for name in files}
             actions = ["documents"] if not endings & IMAGES or endings & documents.FORMATS else []
@@ -454,6 +488,8 @@ class Conversation:
             if stop.is_set():
                 raise Halt("已停止当前请求")
         def telemetry(data):
+            if stop.is_set() and data["status"]=="failed":
+                data = data | {"status":"cancelled"}
             turn.setdefault("models",[]).append(data)
             self.memory.save(turn)
         if not direct and self.skill_command(chat,turn,message,checkpoint,telemetry):
@@ -463,7 +499,9 @@ class Conversation:
                          and not SENSITIVE.search(prompt))
         if profile.backend=="openai" and not external_text:
             profile = self.agent.models.main("qwen3:1.7b")
-        saved = self.agent.personal.match(prompt,files,actions) if actions else None
+        saved = self.agent.personal.match(prompt,files,actions) if actions and not answer_body else None
+        if answer_body:
+            reason = "将上条完整回答保存为 Word，等待确认"
         if not direct and not actions and (files or chat["scope"]) and not message.window_session and not message.local_analysis:
             saved = self.agent.personal.match(prompt,files,[])
             if saved:
@@ -527,6 +565,8 @@ class Conversation:
                         if answers:
                             history.append(previous["prompt"][:240]+" → "+" ".join(answers))
             title,body = (word_contents(prompt) or ("","")) if "create_word" in actions else ("","")
+            if answer_body:
+                body = answer_body
             if "create_word" in actions and not chat["scope"]:
                 scope = managed_workspace(chat["id"],self.agent.limits.file_mib*MIB)
                 self.memory.edit(chat["id"],scope=str(scope.root))
@@ -553,6 +593,8 @@ class Conversation:
         if profile.backend=="ollama":
             history = []
             for previous in chat["turns"][-8:]:
+                if previous["status"] in {"error","stopped"}:
+                    continue
                 task = self.task_data(previous)
                 answer = previous.get("answer","")
                 if task and task["status"]=="completed":
@@ -578,11 +620,15 @@ class Conversation:
                 turn["answer"] = "".join(chunks)[:12000]
                 self.memory.save(turn,streaming=True)
                 last = monotonic()
-        answer = self.agent.models.request("text",
-            "Answer the current question conversationally. If the message includes JSON history, only answer current. "
-            "Never claim to have operated on files, software or network resources.",
-            prompt_data,external=external_text,profile_override=profile,
-            on_chunk=on_chunk,checkpoint=checkpoint,telemetry=telemetry)
+        try:
+            answer = self.agent.models.request("text",
+                "Answer the current question conversationally. If the message includes JSON history, only answer current. "
+                "Never claim to have operated on files, software or network resources.",
+                prompt_data,external=external_text,profile_override=profile,
+                on_chunk=on_chunk,checkpoint=checkpoint,telemetry=telemetry)
+        except ModelError:
+            turn["answer"] = "".join(chunks)[:12000]
+            raise
         turn.update(status="answered",answer=answer[:12000],model=profile.name)
 
     def stop(self,cid):

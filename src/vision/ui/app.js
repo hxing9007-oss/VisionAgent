@@ -562,11 +562,18 @@ function markdown(text){
 }
 function modelDetails(events,reason){
   const details=node("details",undefined,"route-details"), results=events.filter(event=>event.status!=="running");
+  const phases={first:"首次响应超时",idle:"输出停顿超时",total:"总时限已到",connect:"连接超时",write:"发送超时"};
   details.append(node("summary","模型调用 · "+results.length+(events.at(-1)?.status==="running"?" · 正在调用":"")));
   if(reason)details.append(node("p",reason,"muted"));
-  if(results.length)details.append(table(["模型","状态","耗时","输入 / 输出 Token"],
-    results.map(m=>[m.model,m.status==="completed"?"已返回":"失败",duration(m.ms),(m.input_tokens??"—")+" / "+(m.output_tokens??"—")])));
+  if(results.length)details.append(table(["模型","状态","首次响应","总耗时","输入 / 输出 Token"],
+    results.map(m=>[m.model,m.status==="completed"?"已返回":m.status==="cancelled"?"已停止":phases[m.timeout_phase]||"失败",
+      duration(m.first_response_ms)||"—",duration(m.ms),(m.input_tokens??"—")+" / "+(m.output_tokens??"—")])));
   return details;
+}
+function modelActivity(model,writing=false){
+  const label=node("small",(writing?"正在生成回复":"正在等待响应")+" · "+model.model,"muted");
+  if(model.started)label.append(" · ",elapsedLabel({state:"running",started:model.started}));
+  return label;
 }
 function duration(ms){return ms==null?"":ms===0?"<1 ms":ms<1000?ms+" ms":(ms/1000).toFixed(1)+" s";}
 function elapsedLabel(step){
@@ -691,7 +698,8 @@ function renderTurn(turn){
     else attachments.textContent=turn.files.join(" · ");
     block.append(attachments);
   }
-  if(turn.status==="thinking")block.append(node("p",turn.routing?.at(-1)?.text||"正在理解需求…","state"));
+  const running=turn.models?.at(-1)?.status==="running"&&turn.status==="thinking";
+  if(turn.status==="thinking"&&!running)block.append(node("p",turn.routing?.at(-1)?.text||"正在理解需求…","state"));
   if(turn.routing?.length){
     const details=node("details",undefined,"route-details");
     const candidates=turn.routing.find(event=>event.tools);
@@ -706,16 +714,19 @@ function renderTurn(turn){
     block.append(details);
   }
   if(turn.skill_progress?.length)block.append(node("p",turn.skill_progress.join(" → "),"muted"));
+  if(turn.partial_answer)block.append(node("small","未完成的回答","muted"),markdown(turn.partial_answer));
   if(turn.answer)block.append(markdown(turn.answer));
   if(turn.skill_draft)block.append(action(turn.skill_ready===false?"查看失败草稿":"审核并注册技能",()=>reviewSkill(turn.skill_draft)));
   if(turn.models?.length){
-    if(turn.status==="thinking"&&turn.models.at(-1).status==="running")block.append(node("small","正在调用 "+turn.models.at(-1).model,"muted"));
+    if(running)block.append(modelActivity(turn.models.at(-1),!!turn.answer));
     else if(turn.status!=="thinking")block.append(modelDetails(turn.models,turn.route));
   }
-  if(turn.status==="answered"){
+  if(turn.status==="answered"||turn.retryable_answer){
     const tools=node("div",undefined,"bar wrap message-actions");
-    tools.append(action("复制",async()=>{await navigator.clipboard.writeText(turn.answer);notice("已复制");},"quiet"));
-    if(!turn.files.length&&!turn.skill_progress)tools.append(action("重新生成",async()=>{
+    if(turn.status==="answered"||turn.partial_answer)tools.append(action("复制",async()=>{
+      await navigator.clipboard.writeText(turn.partial_answer||turn.answer);notice("已复制");
+    },"quiet"));
+    if(!turn.files.length&&!turn.skill_progress)tools.append(action(turn.retryable_answer?"重新尝试":"重新生成",async()=>{
       const model=$("model").value;
       await post("/api/chats/"+state.id+"/regenerate/"+turn.id,{prompt:turn.prompt,model});
       await refresh(true);
@@ -732,10 +743,15 @@ function renderTask(task){
   const model=task.models?.at(-1);
   const cwd=task.scope;
   block.append(node("p",run&&task.status==="running"?(toolLabels[run.tool]||"正在执行")+"…":names[task.status]||task.status,"state"));
-  if(task.status==="running"&&model?.status==="running")block.append(node("small","正在调用 "+model.model,"muted"));
+  if(task.status==="running"&&model?.status==="running")block.append(modelActivity(model));
   if(task.status==="awaiting") block.append(node("strong",task.title));
   if(task.status==="awaiting"){
     if(cwd)block.append(node("small",cwd,"muted"));
+    if(task.steps.length===1&&task.steps[0].tool==="write_word"&&task.steps[0].args?.body){
+      const draft=node("details");
+      draft.append(node("summary","预览 Word 正文"),node("pre",task.steps[0].args.body));
+      block.append(draft);
+    }
     const list=node("ol",undefined,"step-list");
     task.steps.forEach(s=>list.append(node("li",s.label)));
     block.append(list,node("p",task.message,"muted"));
@@ -939,9 +955,11 @@ function modelForm(host,role,values,ranges){
   details.append(node("summary","推理参数"),config);
   const fields={}, rows={};
   for(const [key,label,type] of [["name","模型名称","text"],["base","Base URL","text"],["key","API Key","password"],
-    ["timeout","超时（秒）","number"],["temperature","温度","number"],["tokens","输出 Token","number"],
+    ["first_timeout","首次响应时限（秒）","number"],["timeout","输出停顿时限（秒）","number"],
+    ["temperature","温度","number"],["tokens","输出 Token","number"],
     ["context_tokens","上下文 Token","number"]]){
     const [row,input]=field(label,values[key],type);
+    input.name=key;
     if(type==="number")numeric(input,ranges[key]);
     if(key==="key"){input.autocomplete="off";input.placeholder="留空可保留已保存的密钥";}
     fields[key]=input;rows[key]=row;(type==="number"?config:host).append(row);
@@ -956,6 +974,8 @@ function modelForm(host,role,values,ranges){
   host.append(controls,details);
   backend.onchange=()=>{
     rows.key.hidden=backend.value!=="openai";
+    rows.first_timeout.hidden=backend.value!=="ollama";
+    rows.timeout.firstChild.textContent=backend.value==="ollama"?"输出停顿时限（秒）":"响应及停顿时限（秒）";
     imageFlag.hidden=backend.value!=="openai"||role!=="text";
     rows.base.hidden=rows.name.hidden=details.hidden=backend.value==="off";
     controls.lastChild.disabled=backend.value==="off";

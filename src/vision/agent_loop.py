@@ -94,12 +94,12 @@ class AgentLoop:
         first = next(iter(ready.values()))
         if not self.active:
             return first
-        self.checkpoint()
         self.last_call = None
         try:
+            self.checkpoint()
             if self.profile.backend!="ollama" or self.profile.context_tokens<2048:
                 raise ModelError("需要支持工具调用且上下文至少 2048 Token 的本机模型")
-            if self.rounds>=MAX_ROUNDS or deadline-monotonic()<self.profile.timeout+2:
+            if self.rounds>=MAX_ROUNDS or deadline-monotonic()<5:
                 raise ModelError("本机调度轮数或剩余时间不足")
             menu = {name:bindings(steps[i],i) for name,i in ready.items()}
             functions = [declaration(name,menu[name],self.notes[steps[i]["skill"]]) for name,i in ready.items()]

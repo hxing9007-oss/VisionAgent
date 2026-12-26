@@ -1,6 +1,8 @@
 """Regression checks for real local files, dispatch and lifecycle failures."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +15,7 @@ from src.vision.api import make_app
 from src.vision.conversation import select
 from src.vision.engine import Agent, Request
 from src.vision.evaluation import execute, preview, wait_for, write_pdf
-from src.vision.model import InferenceError, read_answer
+from src.vision.model import InferenceError, Profile, ResponseWindow, read_answer
 from src.vision.store import Store
 from src.vision.tools import TOOLS
 
@@ -202,6 +204,7 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
         for role in ("text","vision","coding"):
             profile = client.get("/api/settings").json()[role]
             profile["timeout"] = 65
+            profile["first_timeout"] = 150
             client.put("/api/settings/model/"+role,json=profile).raise_for_status()
         client.put("/api/tools/move_file",json={"enabled":False}).raise_for_status()
         client.put("/api/skills/images",json={"enabled":False}).raise_for_status()
@@ -213,6 +216,198 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
         self.assertIn("images",reopened.disabled_skills)
         for role in ("text","vision","coding"):
             self.assertEqual(reopened.models.profile(role).timeout,65)
+            self.assertEqual(reopened.models.profile(role).first_timeout,150)
+        self.assertEqual(reopened.models.main("qwen2.5:3b").first_timeout,150)
+
+    def test_timeout_settings_backwards_compatible(self):
+        client = self.client()
+        old = {"backend":"ollama","name":"qwen3:1.7b","timeout":25}
+        saved = client.put("/api/settings/model/text",json=old).raise_for_status().json()
+        self.assertEqual((saved["timeout"],saved["first_timeout"]),(25,90))
+        self.assertEqual(Profile.model_validate(old|{"timeout":120}).first_timeout,120)
+        for field in ("timeout","first_timeout"):
+            bounds = client.get("/api/settings").json()["ranges"]["model"][field]
+            self.assertEqual((bounds["minimum"],bounds["maximum"]),(3,600))
+            for invalid in (2,601):
+                error = client.put("/api/settings/model/text",json=old|{field:invalid})
+                self.assertTrue(400<=error.status_code<500)
+                self.assertIn("600",error.json()["detail"])
+        self.assertEqual(self.agent.models.main("auto").first_timeout,90)
+
+    def test_first_response_and_progress_have_independent_budgets(self):
+        with patch("src.vision.model.monotonic",return_value=0) as now:
+            details = {}
+            window = ResponseWindow("local",90,25,lambda:None,details)
+            now.return_value = 32
+            window.progress(False)
+            now.return_value = 44
+            window.progress(True)
+            self.assertEqual(details,{"first_response_ms":32000,"first_text_ms":44000})
+            for second in (67,89,112,135):
+                now.return_value = second
+                window.progress(True)
+            now.return_value = 161
+            with self.assertRaisesRegex(InferenceError,"停顿超时"):
+                window.check()
+            self.assertEqual(details["timeout_phase"],"idle")
+
+            window = ResponseWindow("local",90,25,lambda:None,details)
+            now.return_value += 91
+            with self.assertRaisesRegex(InferenceError,"首次响应超时"):
+                window.check()
+            self.assertEqual(details["timeout_phase"],"first")
+
+            window = ResponseWindow("local",90,25,lambda:None,details)
+            for _ in range(10):
+                now.return_value += 20
+                window.progress(True)
+            now.return_value += 15
+            with self.assertRaisesRegex(InferenceError,"总时限"):
+                window.check()
+            self.assertEqual(details["timeout_phase"],"total")
+
+    def test_http_stall_retry_and_stop_before_headers(self):
+        """A real loopback peer withholds bytes. The client must close its own socket."""
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        import json
+        started,closed = Event(),Event()
+        requests = []
+        class Stall(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+
+            def do_GET(self):
+                models = [{"name":"local","size":1}] if self.path=="/api/tags" else []
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"models":models}).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(body)
+                if len(requests)==1:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":{"content":"unverified partial"},"done":false}\n')
+                    self.wfile.flush()
+                started.set()
+                self.connection.settimeout(12)
+                try:
+                    if not self.connection.recv(1):
+                        closed.set()
+                except ConnectionError:
+                    closed.set()
+
+        with ThreadingHTTPServer(("127.0.0.1",0),Stall) as server:
+            worker = Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            try:
+                hub = self.agent.models
+                hub.text = Profile(backend="ollama",base=f"http://127.0.0.1:{server.server_port}",
+                                   name="local",timeout=3,first_timeout=90)
+                with self.client() as client:
+                    path = "/api/chats/"+client.post("/api/chats").json()["id"]
+                    client.post(path+"/messages",json={"prompt":"请解释注意力机制"}).raise_for_status()
+                    self.assertTrue(started.wait(5))
+                    self.agent.worker.submit(lambda:None).result(timeout=8)
+                    self.assertTrue(closed.wait(2))
+                    turn = client.get(path).json()["turns"][-1]
+                    self.assertEqual(turn["status"],"error")
+                    self.assertEqual(turn["failure"]["phase"],"idle")
+                    self.assertEqual(turn["models"][-1]["error_code"],"timeout")
+                    self.assertEqual(turn["partial_answer"],"unverified partial")
+                    self.assertTrue(turn["retryable_answer"])
+                    self.assertEqual(len(requests),1)
+                    started.clear()
+                    closed.clear()
+                    client.post(path+"/regenerate/"+turn["id"],json={"model":"auto"}).raise_for_status()
+                    self.assertTrue(started.wait(5))
+                    start = monotonic()
+                    client.post(path+"/stop").raise_for_status()
+                    self.agent.worker.submit(lambda:None).result(timeout=4)
+                    self.assertTrue(closed.wait(1))
+                    self.assertLess(monotonic()-start,4)
+                    stopped = client.get(path).json()["turns"][-1]
+                    self.assertEqual(stopped["status"],"stopped")
+                    self.assertEqual(stopped["models"][-1]["status"],"cancelled")
+                    self.assertNotIn("failure",stopped)
+                    self.assertEqual(len(requests),2)
+                    self.assertEqual(requests[1]["messages"],requests[0]["messages"])
+                    self.assertFalse(hub.lock.locked())
+                    started.clear()
+                    closed.clear()
+                    hub.text = hub.text.model_copy(update={"first_timeout":3,"timeout":60})
+                    client.post(path+"/messages",json={"prompt":"请解释注意力机制"}).raise_for_status()
+                    self.assertTrue(started.wait(5))
+                    self.agent.worker.submit(lambda:None).result(timeout=8)
+                    self.assertTrue(closed.wait(2))
+                    cold = client.get(path).json()["turns"][-1]
+                    self.assertEqual(cold["status"],"error")
+                    self.assertEqual(cold["failure"]["phase"],"first")
+                    self.assertNotIn("partial_answer",cold)
+                    self.assertIn("首次响应超时",cold["answer"])
+                    self.assertEqual(requests[2]["messages"],requests[0]["messages"])
+            finally:
+                server.shutdown()
+                worker.join(3)
+
+    def test_followup_document_uses_only_complete_reply_without_embedding(self):
+        from src.vision.memory import Memory
+        from docx import Document
+        memory = Memory(self.agent.store)
+        with self.client() as client,patch.object(self.agent.models,"embed") as embed, \
+                patch.object(self.agent.models,"request") as model:
+            cid = memory.create()["id"]
+            path = "/api/chats/"+cid
+            memory.edit(cid,scope=str(self.root))
+            for status,answer in (("error","超时"),("stopped","部分回答"),("answered","完整回答\n正文示例")):
+                turn = memory.begin(cid,"介绍一个概念",[])
+                turn.update(status=status,model="local",answer=answer,scope=str(self.root))
+                memory.save(turn)
+                client.post(path+"/messages",json={"prompt":"生成文档"}).raise_for_status()
+                for _ in range(2):
+                    self.agent.worker.submit(lambda:None).result(timeout=5)
+                current = client.get(path).json()["turns"][-1]
+                if status!="answered":
+                    self.assertNotIn("task",current)
+                    self.assertIn("指定",current["answer"])
+                    continue
+                task = current["task"]
+                self.assertEqual(task["status"],"awaiting")
+                self.assertFalse(task["artifacts"])
+                self.assertEqual([s["tool"] for s in task["steps"]],["write_word"])
+                self.assertEqual(task["steps"][0]["args"]["body"],answer)
+                done = execute(self.agent,task)
+                self.assertEqual(done["status"],"completed")
+                doc = Document(self.root/done["artifacts"][0])
+                self.assertEqual("\n".join(p.text for p in doc.paragraphs),answer)
+            embed.assert_not_called()
+            model.assert_not_called()
+
+    def test_optional_model_budget_preserves_time_for_report(self):
+        from src.vision.engine import Limits
+        from src.vision.model import ModelError
+        self.agent.limits = Limits(timeout=30)
+        self.agent.models.text = self.agent.models.text.model_copy(update={"timeout":300,"first_timeout":420})
+        path = self.root/"预算.txt"
+        path.write_text("读到原文后保留这段文字。",encoding="utf-8")
+        task = preview(self.agent,self.root,"office",sources=[path.name],outputs=["docx"],chinese_report=True)
+        def exhaust(*args,**kwargs):
+            job = self.agent.jobs[task["id"]]
+            job.deadline = monotonic()+2.9
+            with self.assertRaisesRegex(ModelError,"剩余时间"):
+                kwargs["checkpoint"]()
+            job.checkpoint()
+            kwargs["checkpoint"]()
+
+        with patch.object(self.agent.models,"request",side_effect=exhaust) as model:
+            done = execute(self.agent,task)
+        model.assert_called_once()
+        self.assertEqual(done["status"],"completed")
+        self.assertIn("原文摘录",done["steps"][0]["result"]["status"])
+        self.assertFalse(done["steps"][0]["verified"])
+        self.assertTrue(done["steps"][-1]["verified"])
+        self.assertIn("保留这段文字",processing.analyze(self.root/done["artifacts"][0])["summary"])
 
     def test_failed_vision_does_not_create_report(self):
         from PIL import Image

@@ -36,7 +36,8 @@ from .workspace import Denied, MIB, Workspace, component, managed_workspace, pla
 UI = Path(__file__).parent/"ui"
 
 
-NUMERIC_LABELS = {"file_mib":"文件大小（MiB）","timeout":"超时（秒）","steps":"最大步骤","retries":"重试次数",
+NUMERIC_LABELS = {"file_mib":"文件大小（MiB）","timeout":"超时（秒）","first_timeout":"首次响应（秒）",
+                  "steps":"最大步骤","retries":"重试次数",
                   "pdf_pages":"PDF 页数","ocr_pages":"每份文档图片识别上限","text_batches":"文档批次","model_batches":"模型批次",
                   "tokens":"输出 Token","context_tokens":"上下文 Token","temperature":"温度"}
 SETTINGS_RANGES = {
@@ -45,11 +46,11 @@ SETTINGS_RANGES = {
     for name,schema in (("limits",Limits),("model",Profile))
 }
 
-def validation_text(error):
+def validation_text(error,group="limits"):
     messages = []
     for item in error.errors()[:5]:
         key = next((v for v in reversed(item["loc"]) if isinstance(v,str)),"")
-        bounds = next((group[key] for group in SETTINGS_RANGES.values() if key in group),None)
+        bounds = SETTINGS_RANGES[group].get(key)
         if bounds:
             messages.append(f"{NUMERIC_LABELS[key]}允许 {bounds['minimum']} 至 {bounds['maximum']}"+
                             (" 的整数" if bounds["type"]=="integer" else ""))
@@ -322,7 +323,8 @@ def make_app(agent=None,key=None):
     @app.post("/api/chats/{cid}/regenerate/{mid}",status_code=202)
     def regenerate(cid: str,mid: str,data: Message):
         previous = next((turn for turn in memory.get(cid)["turns"] if turn["id"]==mid),None)
-        if not previous or previous["status"]!="answered" or previous["files"]:
+        if (not previous or previous["files"] or previous.get("skill_progress") or previous.get("task_id")
+                or previous["status"]!="answered" and not conversations.retryable_answer(previous)):
             raise Denied("只能重新生成未附带文件的问答")
         return conversations.send(cid,Message(prompt=previous["prompt"],model=data.model,allow_external=data.allow_external),
                                   regenerate_from=mid)
@@ -641,7 +643,7 @@ def make_app(agent=None,key=None):
             try:
                 profile = Profile.model_validate(data)
             except ValidationError as error:
-                raise ValueError(validation_text(error)) from None
+                raise ValueError(validation_text(error,"model")) from None
             stored = profile.model_dump()
             if profile.backend=="openai":
                 stored["protected_key"] = crypt_key(profile.key,True)

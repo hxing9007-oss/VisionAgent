@@ -57,7 +57,7 @@ class FormInput(Source):
 class WordDraft(Arguments):
     target: str = Field(min_length=1,max_length=240,pattern=r"(?i)\.docx$")
     title: str = Field(default="",max_length=120)
-    body: str = Field(default="",max_length=1800)
+    body: str = Field(default="",max_length=documents.WORD_BODY_LIMIT)
 
 
 class Export(Arguments):

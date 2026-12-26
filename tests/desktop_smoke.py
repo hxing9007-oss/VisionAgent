@@ -43,6 +43,15 @@ def exercise(window):
     expect("document.querySelector('.skill-row summary').textContent.includes('已启用')")
     click("[data-page=settings]")
     expect("document.querySelectorAll('#toolList button').length===13")
+    click("#textForm details summary")
+    expect("document.querySelector('#textForm input[name=first_timeout]').value==='90'")
+    expect("document.querySelector('#textForm input[name=timeout]').value==='25'")
+    js("document.querySelector('#textForm input[name=first_timeout]').value=125")
+    js("document.querySelector('#textForm input[name=timeout]').value=40")
+    click("#textForm button.primary")
+    expect("document.querySelector('#notice').textContent.includes('模型配置已保存')")
+    expect("document.querySelector('#textForm input[name=first_timeout]').value==='125'")
+    expect("document.querySelector('#textForm input[name=timeout]').value==='40'")
     click("#settings .page-title button")
     expect("document.documentElement.dataset.theme==='dark'")
     window.resize(920,660)
@@ -127,6 +136,8 @@ def main():
             try:
                 exercise(window)
                 assert agent.store.preferences()["limits"]["file_mib"]==10240
+                saved = agent.store.preferences()["model_text"]
+                assert (saved["first_timeout"],saved["timeout"])==(125,40)
             except Exception:
                 errors.append(traceback.format_exc())
             finally:
