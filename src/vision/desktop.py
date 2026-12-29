@@ -84,6 +84,7 @@ class TestWindow:
         self.lock = RLock()
         self.proc = None
         self.handle = None
+        self.token = None
 
     def open(self):
         with self.lock:
@@ -260,7 +261,7 @@ class TestWindow:
                     proc.wait(timeout=3)
             if proc and proc.stdout:
                 proc.stdout.close()
-            self.handle = self.proc = None
+            self.handle = self.proc = self.token = None
 
 def application_names(process_ids, process_name):
     names = {}

@@ -1,5 +1,6 @@
 """Validated tools and deterministic workflow plans."""
 from dataclasses import dataclass, field
+from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
 import os
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import documents, processing, verification
 from .media import MAX_IMAGES, load_image
+from .policy import Origin, suspicious, sensitive
 from .workspace import Conflict, Denied, fingerprint
 
 
@@ -66,6 +68,21 @@ class Export(Arguments):
     sources: list[Annotated[str, Field(min_length=1,max_length=320)]] = Field(min_length=1,max_length=80)
 
 
+class Lookup(Arguments):
+    query: str = Field(min_length=1,max_length=1800)
+    k: int = Field(default=5,ge=1,le=20)
+
+
+class Connector(Arguments):
+    server: str = Field(pattern=r"^[a-f0-9]{32}$")
+    tool: str = Field(pattern=r"^[\w.-]{1,80}$")
+    revision: str = Field(pattern=r"^[a-f0-9]{32}$")
+    arguments: dict
+    label: str = Field(max_length=105)
+    version: str = Field(default="",max_length=120)
+    target: str = Field(default="",max_length=240)
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -99,6 +116,13 @@ class Context:
     collect_image_report: bool = False
     goal: str = ""
     deliver_text: bool = False
+    authorized: frozenset | None = None
+    approved: bool = False
+    policy: object = None
+    knowledge: object = None
+    knowledge_check: object = None
+    connector: object = None
+    parse_cache: object = None
 
 
 def inventory(ctx,_):
@@ -126,14 +150,26 @@ def duplicates(ctx,_):
 
 def extract(ctx,args):
     path = ctx.workspace.checked(args.name,args.version)
+    cache = ctx.parse_cache if not ctx.model else None
+    key = (path,args.version,ctx.limits.pdf_pages,ctx.limits.ocr_pages,ctx.limits.text_batches,
+           ctx.ocr_available,ctx.batch_size)
+    cached = cache is not None and key in cache
+    logged = set()
+    def screen(kind,text):
+        if not ctx.policy or not suspicious(text):
+            return True
+        if kind not in logged:
+            logged.add(kind)
+            ctx.policy.evidence({"ocr":Origin.OCR,"vision":Origin.IMAGE}.get(kind,Origin.DOCUMENT),text,ctx.task)
+        return False
     try:
-        record = processing.analyze(path,stop=ctx.stop,
+        record = deepcopy(cache[key]) if cached else processing.analyze(path,stop=ctx.stop,
             progress=lambda current,total,unit:ctx.report(path.name,current,total,unit),
             max_pages=ctx.limits.pdf_pages,ocr_pages=ctx.limits.ocr_pages,
             max_batches=ctx.limits.text_batches,batch_size=ctx.batch_size,
             model=ctx.model,max_model_batches=ctx.limits.model_batches,
             recognize=(ctx.recognize if ctx.ocr_available else False),vision=ctx.document_vision,
-            detail=lambda counts:ctx.document_progress(args.name,counts))
+            detail=lambda counts:ctx.document_progress(args.name,counts),screen=screen)
     except ImportError as error:
         raise ValueError(f"文档解析 · 缺少读取依赖 {error.name or path.suffix}，请运行 Check-Environment.cmd 检查项目环境") from error
     except (ValueError,RuntimeError,BadZipFile,ParseError,KeyError) as error:
@@ -141,6 +177,14 @@ def extract(ctx,args):
             raise
         raise ValueError(f"文档解析 · {type(error).__name__}：文件无法解析，请检查格式、密码和本机依赖") from error
     ctx.workspace.checked(args.name,args.version)
+    if cached:
+        record["coverage"].update(ocr_calls=0,vision_calls=0)
+        ctx.document_progress(args.name,record["coverage"])
+    elif (cache is not None and not record["notes"] and record["characters"] and not record["coverage"]["vision_calls"]
+            and not sensitive(record["summary"])):
+        if len(cache)>=24:
+            cache.pop(next(iter(cache)))
+        cache[key] = deepcopy(record)
     if not record["characters"] or not record["summary"].strip():
         reason = "；".join(record["notes"]) or "请检查源文件是否为空，以及 OCR、视觉模型和图片识别预算"
         raise ValueError("文档内容识别 · 未提取到有效正文："+reason)
@@ -152,11 +196,11 @@ def extract(ctx,args):
             record["summary"] = chinese[:1200]+"\n\n原文摘录（供核对）\n"+record["summary"]
         except ValueError:
             record["notes"].append("中文摘要未生成，保留原文摘录")
-    status = "已提取"
+    status = "复用已核对版本的解析缓存" if cached else "已提取"
     if record["notes"]:
         status += " · "+"；".join(record["notes"])
     ctx.records.append(record | {"name":args.name,"status":status})
-    result = {"status":status,"characters":record["characters"],"coverage":record["coverage"],"verified":bool(record["characters"] and not record["notes"])}
+    result = {"status":status,"characters":record["characters"],"coverage":record["coverage"],"cached":cached,"verified":bool(record["characters"] and not record["notes"])}
     if ctx.deliver_text:
         result["summary"] = record["summary"]
     return result
@@ -204,6 +248,9 @@ def export(ctx,args):
     except Conflict as error:
         raise ValueError(f"报告重开验证 · {error}") from error
     try:
+        for row in ctx.records:
+            if "knowledge_revision" in row:
+                ctx.knowledge_check(row["knowledge_revision"])
         return publish_report(ctx,args.target,content,checked)
     except OSError as error:
         raise ValueError(f"报告写入 · {type(error).__name__}：请检查目标目录权限和可用空间") from error
@@ -333,16 +380,23 @@ def observe_window(ctx,args):
             elements = []
     ctx.stop()
     words = [entry["name"] for entry in (ctx.recognize or ocr)(image)][:30]
+    if ctx.policy:
+        ctx.policy.guard(Origin.OCR," ".join(words),ref=ctx.task)
+    notice = ""
     if ctx.window_vision and (not words or any(x in ctx.goal for x in ("分析界面","理解界面","理解布局"))):
         from .model import ModelError
         try:
             summary = ctx.window_vision(image,ctx.goal)
+            if ctx.policy:
+                ctx.policy.guard(Origin.IMAGE,summary,ref=ctx.task)
             return {"title":state["title"],"elements":len(elements),"source":"本地视觉模型与 UI Automation",
                     "summary":summary[:1600],"verified":False}
-        except ModelError:
-            pass
+        except ModelError as exc:
+            notice = "视觉模型未完成："+str(exc)[:160]+"，已改用本机控件或文字识别。"
+    if not words and not elements:
+        raise ValueError(notice+"未找到可核对的界面元素")
     return {"title":state["title"],"elements":len(elements),"source":"UI Automation 与 OCR" if ctx.ocr_available else "UI Automation",
-            "summary":" / ".join(words)[:1600] or "已读取授权窗口结构","verified":bool(words or elements)}
+            "summary":notice+(" / ".join(words)[:1600] or "已读取授权窗口结构"),"verified":bool(words or elements)}
 
 
 def operate_window(ctx,args):
@@ -353,7 +407,29 @@ def operate_window(ctx,args):
         return ctx.desktop.command(args.action) | {"verified":True}
 
 
+def sourced(ctx,record,title):
+    summary = record["summary"].strip()
+    if not summary:
+        raise ValueError("未获得可交付的内容")
+    notes = [c["name"]+" "+c["location"] for c in record.get("citations",[])]
+    if notes:
+        summary += "\n\n"+"\n".join(f"[{i}] {s}" for i,s in enumerate(notes,1))
+    row = {"name":title,"title":title,"summary":summary,"status":record["status"],
+           "characters":len(summary),"coverage":{"processed":1},"notes":[]}
+    if "citations" in record:
+        if not notes:
+            raise ValueError("知识库未找到可用来源，请补充资料或换一个检索词")
+        row["knowledge_revision"] = record["retrieval"]["revision"]
+        ctx.knowledge_check(row["knowledge_revision"])
+    ctx.records.append(row)
+    return record
+
+
 TOOLS = {tool.name:tool for tool in [
+    Tool("search_knowledge","检索本地知识库并引用原始资料","read",Lookup,
+         lambda c,a:sourced(c,c.knowledge(a.query,a.k),"知识库检索")),
+    Tool("call_mcp","调用当前批准的 MCP 工具","external",Connector,
+         lambda c,a:sourced(c,c.connector(c,a),a.label)),
     Tool("list_files","读取工作区文件名、大小与扩展名","read",Empty,inventory),
     Tool("find_duplicates","按 SHA-256 比对重复文件","read",Empty,duplicates),
     Tool("read_document","读取文档并提取摘要","read",Source,extract),

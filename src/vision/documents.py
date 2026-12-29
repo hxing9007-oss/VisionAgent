@@ -3,7 +3,7 @@ from io import BytesIO
 import re
 from typing import Literal
 
-FORMATS = {".txt",".md",".pdf",".docx",".xlsx",".csv",".pptx"}
+FORMATS = {".txt",".md",".markdown",".pdf",".docx",".xlsx",".csv",".pptx"}
 WORD_BODY_LIMIT = 1800
 FIELDS = {"name":("姓名","name","full name"),"email":("邮箱","邮件","email","e-mail"),
           "department":("部门","department","team"),"notes":("备注","notes","note")}

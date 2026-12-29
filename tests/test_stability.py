@@ -34,6 +34,36 @@ class Stability(unittest.TestCase):
         return TestClient(make_app(self.agent,key="local-test"),base_url="http://localhost",
                           headers={"Authorization":"Bearer local-test"})
 
+    def test_request_id_survives_redelivery_and_new_submission_is_distinct(self):
+        with self.client() as client:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            fields = {"prompt":"生成 Word 文档：本地测试","request_id":"a"*32}
+            send = lambda data:client.post(path+"/messages",json=data)
+            first = send(fields).raise_for_status().json()
+            again = send(fields).raise_for_status().json()
+            self.assertTrue(again["replayed"])
+            self.assertEqual(first["id"],again["id"])
+            self.assertEqual(send(fields|{"prompt":"查看目录"}).status_code,403)
+            self.agent.worker.submit(lambda:None).result(timeout=5)
+            turns = client.get(path).json()["turns"]
+            self.assertEqual(len(turns),1)
+            plan = wait_for(self.agent,turns[0]["task_id"],{"awaiting","failed"})
+            done = execute(self.agent,plan)
+            self.assertEqual(done["status"],"completed")
+            self.assertEqual(send(fields).json()["id"],first["id"])
+            self.assertEqual(len(self.agent.store.tasks()),1)
+            new = send(fields|{"request_id":"b"*32}).raise_for_status().json()
+            self.assertNotEqual(new["id"],first["id"])
+            self.agent.worker.submit(lambda:None).result(timeout=5)
+            task_id = client.get(path).json()["turns"][-1]["task_id"]
+            wait_for(self.agent,task_id,{"awaiting"})
+            self.agent.control(task_id,"stop")
+            self.assertNotIn(task_id,self.agent.jobs)
+            self.assertIn(task_id,self.agent.recent_requests)
+            client.delete(path).raise_for_status()
+            self.assertNotIn(task_id,self.agent.recent_requests)
+
     def test_registry(self):
         registered = {name for item in self.agent.skills.values() for name in item["tools"]}
         self.assertEqual(registered,set(TOOLS))
@@ -158,6 +188,58 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
         with self.assertRaises(InferenceError):
             read_answer(response,True,False,None,lambda:None,{"reasoning_present":False})
 
+    def test_unusable_ollama_metadata_is_a_protocol_failure(self):
+        """Malformed preflight must not abort the calling router with a TypeError."""
+        hub = self.agent.models
+        for endpoint,response in (
+                ("tags",httpx.Response(200,content=b"not JSON")),
+                ("tags",httpx.Response(200,json={"models":[None]})),
+                ("tags",httpx.Response(200,json={"models":[{"name":"local","size":"large"}]})),
+                ("show",httpx.Response(200,json=["vision"])),
+                ("show",httpx.Response(200,json={"capabilities":"vision"})),
+                ("ps",httpx.Response(200,json={"models":"unavailable"}))):
+            with self.subTest(endpoint=endpoint),patch.object(hub,"control_request",return_value=response):
+                response.request = httpx.Request("GET","http://127.0.0.1/api/"+endpoint)
+                with self.assertRaises(InferenceError) as error:
+                    if endpoint=="tags":
+                        hub.local_models(None,hub.text.base)
+                    elif endpoint=="show":
+                        hub.capabilities(None,hub.text.base,"local","v1")
+                    else:
+                        hub._last_local = (hub.text.base,"local")
+                        try:
+                            hub.release_previous(None,None,lambda:None)
+                        finally:
+                            hub._last_local = None
+                self.assertEqual(error.exception.code,"protocol")
+                self.assertIn("/api/"+endpoint,str(error.exception))
+                self.assertFalse(hub._capabilities)
+
+    def test_untrusted_finish_reasons_do_not_complete_answers(self):
+        import json
+        for reason in (["stop"],"error","content_filter","tool_calls"):
+            chunk = {"choices":[{"delta":{"content":"unverified"},"finish_reason":reason}]}
+            response = httpx.Response(200,content="data: "+json.dumps(chunk)+"\r\n\r\ndata: [DONE]\r\n")
+            with self.subTest(reason=reason):
+                with self.assertRaises(InferenceError) as error:
+                    read_answer(response,False,True,None,lambda:None,{"reasoning_present":False})
+                self.assertIn(error.exception.code,{"protocol","filtered","unexpected_tools"})
+
+    def test_bounded_model_frames_accept_split_utf8_and_reject_oversize(self):
+        frame = 'data: {"choices":[{"delta":{"content":"中文"},"finish_reason":"stop"}]}\r\n\r\ndata: [DONE]\r\n'
+        stream = (bytes([b]) for b in frame.encode())
+        self.assertEqual(read_answer(httpx.Response(200,content=stream),False,True,None,lambda:None,
+                                     {"reasoning_present":False}),"中文")
+        seen = []
+        def oversized():
+            for i in range(512):
+                seen.append(i)
+                yield b" "*32768
+        with self.assertRaises(InferenceError) as error:
+            read_answer(httpx.Response(200,content=oversized()),True,True,None,lambda:None,{"reasoning_present":False})
+        self.assertEqual(error.exception.code,"limit")
+        self.assertLess(len(seen),512)
+
     def test_disabled_personal_skill_after_preview(self):
         from src.vision.personal import policy,signature
         flow = policy({"actions":["create_word"],"outputs":["docx"],"rename":False,"copy_files":False})
@@ -217,13 +299,16 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
         for role in ("text","vision","coding"):
             self.assertEqual(reopened.models.profile(role).timeout,65)
             self.assertEqual(reopened.models.profile(role).first_timeout,150)
+            self.assertIsNone(reopened.models.profile(role).first_limit)
         self.assertEqual(reopened.models.main("qwen2.5:3b").first_timeout,150)
+        self.assertIsNone(reopened.models.main("qwen2.5:3b").first_limit)
 
     def test_timeout_settings_backwards_compatible(self):
         client = self.client()
         old = {"backend":"ollama","name":"qwen3:1.7b","timeout":25}
         saved = client.put("/api/settings/model/text",json=old).raise_for_status().json()
         self.assertEqual((saved["timeout"],saved["first_timeout"]),(25,90))
+        self.assertTrue(saved["wait_until_done"])
         self.assertEqual(Profile.model_validate(old|{"timeout":120}).first_timeout,120)
         for field in ("timeout","first_timeout"):
             bounds = client.get("/api/settings").json()["ranges"]["model"][field]
@@ -266,6 +351,154 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
                 window.check()
             self.assertEqual(details["timeout_phase"],"total")
 
+    def test_continuous_inference_preserves_tool_budget_and_cancellation(self):
+        from src.vision.engine import Job, Limits, Halt
+        job = Job(None,Request(goal="测试推理"),Limits(timeout=10))
+        with patch("src.vision.engine.monotonic",return_value=0) as clock, \
+                patch("src.vision.model.monotonic",side_effect=clock):
+            job.deadline = 10
+            clock.return_value = 2
+            def slow():
+                details = {}
+                window = ResponseWindow("local",None,3,job.optional_inference,details)
+                clock.return_value += 3600
+                window.progress(False)
+                clock.return_value += 3600
+                window.progress(True)
+                self.assertEqual(details,{"first_response_ms":3600000,"first_text_ms":7200000})
+                self.assertEqual(job.remaining(),8)
+                return "ok"
+            self.assertEqual(job.run_model(slow),"ok")
+            self.assertEqual(job.remaining(),8)
+            def cancel():
+                clock.return_value += 3600
+                job.cancelled = True
+                job.checkpoint()
+            with self.assertRaisesRegex(Halt,"用户已停止"):
+                job.run_model(cancel)
+            self.assertIsNone(job.model_started)
+            self.assertEqual(job.remaining(),8)
+            job.cancelled = False
+            clock.return_value += 9
+            with self.assertRaisesRegex(Halt,"执行时限"):
+                job.checkpoint()
+
+    def test_wait_without_client_deadlines_across_providers(self):
+        """Inspect actual HTTPX timeout extensions, then reject the call at the gateway."""
+        from PIL import Image
+        import json
+        from src.vision.model_access import grant_binding
+        hub = self.agent.models
+        client = httpx.Client
+        calls = []
+        def service(request):
+            limits = request.extensions["timeout"]
+            self.assertEqual(limits,dict.fromkeys(("connect","read","write","pool")))
+            if request.url.path=="/api/tags":
+                return httpx.Response(200,json={"models":[{"name":name,"size":1,"digest":"test"}
+                     for name in ("chosen",hub.text.name,hub.coding.name,hub.vision.name)]})
+            if request.url.path=="/api/show":
+                return httpx.Response(200,json={"capabilities":["tools","vision"]})
+            if request.url.path=="/api/ps":
+                return httpx.Response(200,json={"models":[]})
+            calls.append((request.url.path,json.loads(request.content)["model"]))
+            return httpx.Response(504,text="Gateway Timeout")
+        def rejected(call,**options):
+            previous = len(calls)
+            with self.assertRaises(InferenceError) as captured:
+                call(**options)
+            self.assertEqual(captured.exception.code,"provider_timeout")
+            self.assertIn("504",str(captured.exception))
+            self.assertEqual(len(calls),previous+1)
+
+        with patch("src.vision.model.httpx.Client",side_effect=lambda **kw:client(
+                transport=httpx.MockTransport(service),**kw)):
+            for role in ("text","coding","vision"):
+                options = {"image":Image.new("RGB",(12,12),"blue")} if role=="vision" else {}
+                if role=="coding":
+                    options["schema"] = {"type":"object"}
+                rejected(hub.request,role=role,instruction="test",**options)
+                remote = Profile(backend="openai",name="remote",base="https://example.test/v1",key="test-only",
+                                 timeout=3,first_timeout=3)
+                hub.grants[role] = grant_binding(remote)
+                if role=="vision":
+                    hub.grants["image_root"] = str(self.root.resolve())
+                    options["image_scope"] = str(self.root)
+                rejected(hub.request,role=role,instruction="test",external=True,
+                         profile_override=remote,on_chunk=(lambda _:None) if role=="text" else None,**options)
+            self.assertTrue(hub.supports_image(hub.vision))
+            rejected(hub.request,role="text",instruction="test",profile_override=hub.main("chosen"),
+                     functions=[{"type":"function"}])
+            rejected(hub.embed,texts=["test"],checkpoint=lambda:None,telemetry=lambda _:None)
+        self.assertEqual(len(calls),8)
+
+    def test_external_vision_rechecks_scope_before_transport(self):
+        from PIL import Image
+        from src.vision.model import ModelError
+        from src.vision.model_access import grant_binding
+        hub = self.agent.models
+        profile = Profile(backend="openai",name="remote",base="https://example.test/v1",key="test-only")
+        hub.grants["vision"] = grant_binding(profile)
+        original = str(self.root.resolve())
+        with patch("src.vision.model.httpx.Client.stream") as transport:
+            for replacement in ("",str(self.root.parent.resolve())):
+                with self.subTest(replacement=replacement):
+                    hub.grants["image_root"] = replacement
+                    with self.assertRaisesRegex(ModelError,"图片目录授权"):
+                        hub.request("vision","test",image=Image.new("RGB",(12,12)),external=True,
+                                    profile_override=profile,image_scope=original)
+                    transport.assert_not_called()
+
+    def test_continuous_wait_stops_preflight_queue_and_model_checks(self):
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from concurrent.futures import ThreadPoolExecutor
+        arrived,closed = Event(),Event()
+        class Stall(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+            def do_GET(self):
+                arrived.set()
+                self.connection.settimeout(12)
+                try:
+                    if not self.connection.recv(1):
+                        closed.set()
+                except ConnectionError:
+                    closed.set()
+        with ThreadingHTTPServer(("127.0.0.1",0),Stall) as server:
+            worker = Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            try:
+                hub = self.agent.models
+                hub.text = Profile(backend="ollama",base=f"http://127.0.0.1:{server.server_port}",
+                                   name="local",timeout=3,first_timeout=3)
+                with self.client() as client,ThreadPoolExecutor(max_workers=2) as checks:
+                    path = "/api/settings/model/text/check"
+                    check = checks.submit(client.post,path)
+                    self.assertTrue(arrived.wait(5))
+                    chat = "/api/chats/"+client.post("/api/chats").json()["id"]
+                    client.post(chat+"/messages",json={"prompt":"你好"}).raise_for_status()
+                    self.assertFalse(closed.wait(3.25))
+                    self.assertFalse(check.done())
+                    self.assertEqual(client.get(chat).json()["turns"][-1]["status"],"thinking")
+                    client.post(chat+"/stop").raise_for_status()
+                    self.agent.worker.submit(lambda:None).result(timeout=3)
+                    self.assertEqual(client.get(chat).json()["turns"][-1]["status"],"stopped")
+                    self.assertFalse(closed.is_set())
+                    client.post(path+"?stop=true").raise_for_status()
+                    self.assertTrue(check.result(timeout=3).json()["stopped"])
+                    self.assertTrue(closed.wait(1))
+                    self.assertFalse(hub.lock.locked())
+                    arrived.clear()
+                    closed.clear()
+                    check = checks.submit(client.post,path)
+                    self.assertTrue(arrived.wait(5))
+                    client.post("/api/emergency").raise_for_status()
+                    self.assertTrue(check.result(timeout=3).json()["stopped"])
+                    self.assertTrue(closed.wait(1))
+            finally:
+                server.shutdown()
+                worker.join(3)
+
     def test_http_stall_retry_and_stop_before_headers(self):
         """A real loopback peer withholds bytes. The client must close its own socket."""
         from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -304,7 +537,7 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
             try:
                 hub = self.agent.models
                 hub.text = Profile(backend="ollama",base=f"http://127.0.0.1:{server.server_port}",
-                                   name="local",timeout=3,first_timeout=90)
+                                   name="local",timeout=3,first_timeout=90,wait_until_done=False)
                 with self.client() as client:
                     path = "/api/chats/"+client.post("/api/chats").json()["id"]
                     client.post(path+"/messages",json={"prompt":"请解释注意力机制"}).raise_for_status()

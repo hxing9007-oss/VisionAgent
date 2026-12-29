@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>VisionAgent</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/app.js"></script>
+<script defer src="/assets/extensions.js"></script>
 </head>
 <body>
 <aside class="sidebar">
@@ -10,7 +11,13 @@
   <button id="newChat" class="new-chat" type="button" title="新建会话"><b>新建会话</b></button>
   <label class="search"><span class="sr">搜索会话</span><input type="search" id="search" placeholder="搜索会话"></label>
   <nav id="history" aria-label="历史会话"></nav>
-  <div class="sidebar-bottom"><button data-page="skills"><b>技能管理</b></button><button data-page="settings"><b>设置</b></button></div>
+  <div class="sidebar-bottom">
+    <button data-page="knowledge"><b>知识库</b></button>
+    <button data-page="skills"><b>技能与工具</b></button>
+    <button data-page="evaluation"><b>自动化评测</b></button>
+    <button data-page="security"><b>安全中心</b></button>
+    <button data-page="settings"><b>系统设置</b></button>
+  </div>
 </aside>
 <main>
   <header><button id="back" type="button" class="quiet" hidden>返回智能助手</button><div id="title">智能助手</div><button id="chatMenu" class="quiet" type="button" aria-label="会话操作" hidden></button></header>
@@ -36,25 +43,95 @@
       </div>
     </form>
   </section>
+  <section id="knowledge" class="page secondary" hidden>
+    <div class="page-title"><h1>知识库</h1><p>导入资料后，可在对话中提问、比较多份文档或根据来源生成报告。</p></div>
+    <form id="lookup" class="stack">
+      <div class="bar wrap"><input type="search" id="lookupText" class="expand" placeholder="输入问题或关键词" aria-label="检索资料" maxlength="1800" required>
+        <button id="lookupSubmit" class="primary">检索</button><button type="button" id="stopLookup" hidden>停止</button><button type="button" id="askLibrary">在对话中提问</button></div>
+      <details><summary>检索选项</summary><div class="bar wrap options">
+        <label>检索方式<select id="lookupMode"><option value="rrf">混合检索</option><option value="keyword">关键词</option><option value="bm25">BM25</option><option value="embedding">向量</option></select></label>
+        <label>片段上限<input type="number" id="lookupK" value="5" min="1" max="20" required></label>
+        <label class="check"><input type="checkbox" id="lookupRank" checked>混合检索后重排</label>
+      </div></details>
+    </form>
+    <div id="lookupResults" class="stack" aria-live="polite"></div>
+    <section class="group stack"><div class="bar wrap"><h2 class="expand">本地资料</h2>
+      <button id="importWorkspace">从授权目录选择</button><button id="importFiles">导入文件</button>
+      <input type="file" hidden multiple id="libraryPicker" accept=".pdf,.docx,.pptx,.txt,.md,.markdown,.csv,.xlsx"></div>
+      <p class="muted" id="libraryHelp">支持 PDF、DOCX、PPTX、TXT、Markdown、XLSX 和 CSV。移除索引会保留原文件。</p>
+      <div id="importTasks" class="stack"></div><div id="documents" class="stack"></div></section>
+  </section>
   <section id="skills" class="page secondary" hidden>
-    <div class="page-title"><h1>技能管理</h1><p>助手会按任务选择已启用的技能。</p></div>
-    <input type="search" id="skillSearch" placeholder="搜索技能" aria-label="搜索技能">
-    <button type="button" id="createSkill">创建技能</button>
-    <div id="skillList" class="stack"></div>
+    <div class="page-title"><h1>技能与工具</h1><p>助手会按任务选择已启用的技能。工具授权独立生效。</p></div>
+    <nav class="bar tabs" id="skillsNav" aria-label="技能分组"><button data-section="skillSection" aria-pressed="true">技能</button>
+      <button data-section="toolSection">本机工具</button><button data-section="connectorSection">MCP 服务</button></nav>
+    <div id="skillSection">
+      <div class="bar wrap"><input type="search" id="skillSearch" placeholder="搜索技能" aria-label="搜索技能"><button type="button" id="createSkill">创建技能</button></div>
+      <div id="skillList" class="stack"></div>
+    </div>
+    <div id="toolSection" hidden><div id="toolList" class="stack"></div></div>
+    <div class="stack" id="connectorSection" hidden>
+      <p class="muted">连接后逐项选择允许的工具。每次调用都会再次显示目标、参数并等待确认。</p>
+      <details id="addConnection"><summary>添加 MCP 服务</summary>
+        <form class="group stack" id="connectForm">
+          <div class="settings-grid">
+            <label>名称<input required id="serverName" maxlength="24" placeholder="例如 资料助手"></label>
+            <label>连接方式<select id="serverType"><option value="builtin">内置服务 · 标准输入输出</option><option value="http">外部服务 · Streamable HTTP</option></select></label>
+          </div>
+          <label id="serverEndpoint" hidden>服务地址<input id="serverUrl" type="url" placeholder="http://127.0.0.1:8000/mcp" maxlength="400"></label>
+          <div id="serverLocal" class="stack">
+            <div class="bar wrap"><input aria-label="MCP 授权目录" id="serverRoot" class="expand" maxlength="320" placeholder="选择专用文件夹"><button id="serverChoose" type="button">选择文件夹</button></div>
+            <label class="check"><input type="checkbox" id="serverLibrary">同时提供本机知识库查询工具</label>
+          </div>
+          <label>连接与执行时限（秒）<input id="serverTimeout" type="number" value="30" min="3" max="180" required></label>
+          <button id="connectSubmit" class="primary">连接并检查工具</button>
+        </form>
+      </details>
+      <div id="connectionProgress" class="bar wrap" hidden>
+        <span class="muted expand" role="status" id="connectionStatus"></span>
+        <button type="button" id="stopConnection">停止检查</button>
+      </div>
+      <div id="connections" class="stack"></div>
+    </div>
+  </section>
+  <section id="evaluation" class="page secondary" hidden>
+    <div class="page-title"><h1>自动化评测</h1><p>在临时工作区使用固定样例，核对执行过程、检索结果和生成文件。</p></div>
+    <div class="stack">
+      <div class="bar wrap">
+        <label class="check"><input id="evaluateGui" type="checkbox"> 包含测试窗口</label>
+        <label class="check"><input id="evaluateModels" type="checkbox"> 对照本地模型</label>
+        <select id="compareModel" hidden aria-label="对照模型"></select>
+        <button class="primary" id="runEvaluation">运行评测</button><button id="stopEvaluation" hidden>停止评测</button>
+      </div>
+      <p id="evaluationStatus" class="muted" aria-live="polite"></p>
+      <div class="bar wrap"><select class="expand" id="experiments" aria-label="评测历史"></select>
+        <button id="loadEvaluation">刷新报告</button><button id="exportEvaluation" disabled>导出 JSON</button></div>
+      <div id="metrics" class="stack"></div>
+    </div>
+  </section>
+  <section id="security" class="page secondary" hidden>
+    <div class="page-title"><h1>安全中心</h1><p>查看权限范围、审批记录和拦截原因。</p></div>
+    <div class="bar wrap"><button id="emergency" class="danger">紧急停止全部任务</button><button id="loadAudit">刷新记录</button></div>
+    <div id="boundaries" class="group stack"></div>
+    <div id="securityExperiment" class="group stack"></div>
+    <div id="audit" class="group stack"></div>
   </section>
   <section id="settings" class="page secondary" hidden>
     <div class="page-title"><h1>设置</h1></div>
     <nav id="settingsNav" class="bar wrap" aria-label="设置分组"></nav>
     <div class="settings-grid" id="modelsSection"><form id="textForm" class="stack group"></form><form id="visionForm" class="stack group"></form><form id="codingForm" class="stack group"></form><form id="ocrForm" class="stack group"></form></div>
-    <form id="modelGrants" class="group stack"></form>
+    <details id="extraModels"><summary>向量、重排和增强模型</summary><div class="settings-grid options"><form id="embeddingForm" class="stack group"></form><form id="rerankForm" class="stack group"></form><form id="expertForm" class="stack group"></form></div></details>
+    <details id="grantSection"><summary>外部模型数据授权</summary><form id="modelGrants" class="group stack"></form></details>
     <section class="group stack" id="accessSection"><h2>授权与会话</h2><p id="settingsScope"></p>
       <div class="bar wrap"><button id="settingsFolder">选择文件夹</button><button id="clearScope">解除目录授权</button><button id="settingsWindow">管理窗口授权</button></div>
       <p>会话和执行记录保存在本机。删除会话会清除对话内容，已生成的文件及撤销记录会保留。</p><button id="clearHistory" class="danger">清空会话历史</button></section>
+    <section id="memorySection" class="group stack"><div class="bar wrap"><h2 class="expand">记忆管理</h2>
+      <label class="check"><input type="checkbox" id="memoryEnabled">允许记忆</label><button id="addMemory">添加记忆</button></div>
+      <p class="muted">只保存你确认的偏好、事实和经验。记忆和上下文摘要仅供本机回答使用。关闭会清除摘要，保留已存条目。</p><div id="memoryList" class="stack"></div>
+    </section>
     <details id="advanced"><summary>高级设置</summary><div class="options stack">
       <form id="limits" class="group stack"><h2>任务和资源限制</h2><div id="limitFields" class="settings-grid"></div><label class="check"><input id="replan" type="checkbox"> 文件变化时重新规划</label><button class="primary" type="submit">保存限制</button></form>
-      <section class="group stack"><h2>安全与工具</h2><div class="bar wrap"><button id="emergency" class="danger">紧急停止全部任务</button><button id="loadAudit">查看安全事件</button></div><div id="audit"></div><details><summary>工具权限</summary><div id="toolList" class="stack options"></div></details></section>
-      <section class="group stack"><h2>运行环境</h2><button id="loadSystem">刷新资源用量</button><p id="systemStats"></p></section>
-      <section class="group stack"><h2>评测与对照</h2><div class="bar wrap"><label class="check"><input id="evaluateGui" type="checkbox"> 包含测试窗口</label><label class="check"><input id="evaluateModels" type="checkbox"> 对照本地模型</label><button id="runEvaluation">运行评测</button><button id="loadEvaluation">刷新报告</button></div><p id="evaluationStatus"></p><div id="metrics"></div></section>
+      <section class="group stack"><h2>运行环境与模型用量</h2><button id="loadSystem">刷新资源用量</button><p id="systemStats"></p><div id="usage"></div></section>
     </div></details>
   </section>
 </main>

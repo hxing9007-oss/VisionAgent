@@ -26,12 +26,69 @@ class InferenceError(ModelError):
         self.http_status = http_status
 
 
+def ollama_metadata(response,endpoint):
+    """Only cache typed, local discovery data. Never include raw service output in diagnostics."""
+    response.raise_for_status()
+    invalid = InferenceError("protocol",f"Ollama /api/{endpoint} 返回了无效的模型信息，请检查服务和版本")
+    try:
+        body = response.json()
+    except (ValueError,RecursionError):
+        raise invalid from None
+    if not isinstance(body,dict):
+        raise invalid
+    if body.get("error"):
+        raise provider_error(body["error"])
+    if endpoint=="show":
+        values = body.get("capabilities",[])
+        if not isinstance(values,list) or not all(isinstance(value,str) for value in values):
+            raise invalid
+        return frozenset(values)
+    rows = body.get("models")
+    if not isinstance(rows,list) or not all(isinstance(row,dict) and isinstance(row.get("name"),str)
+            and type(row.get("size",0)) is int and isinstance(row.get("digest",""),str) for row in rows):
+        raise invalid
+    return rows
+
+
+def bounded_body(response,limit,checkpoint,*,prefix=False):
+    data = bytearray()
+    for part in response.iter_bytes():
+        checkpoint()
+        if len(part)>limit-len(data):
+            if not prefix:
+                raise InferenceError("limit","模型响应超限")
+            data.extend(part[:limit-len(data)])
+            break
+        data.extend(part)
+    return data
+
+
+def response_lines(response,checkpoint):
+    """Bound both an unterminated frame and the whole stream before JSON decoding."""
+    tail = bytearray()
+    total = 0
+    for part in response.iter_bytes():
+        checkpoint()
+        total += len(part)
+        if total>16*1024*1024:
+            raise InferenceError("limit","模型响应流超出接收上限")
+        for index,piece in enumerate(part.replace(b"\r",b"\n").split(b"\n")):
+            if index and tail:
+                yield tail.decode("utf-8")
+                tail.clear()
+            if len(tail)+len(piece)>1_000_000:
+                raise InferenceError("limit","模型响应分片超出接收上限")
+            tail.extend(piece)
+    if tail:
+        yield tail.decode("utf-8")
+
+
 class ResponseWindow:
-    """Separate first response, stalled generation and total time on a single HTTP call."""
+    """Cancellable HTTP wait. A missing first limit means no client deadline."""
 
     def __init__(self,model,first,idle,checkpoint,details):
         self.model,self.first,self.idle = model,first,idle
-        self.total = first+min(900,max(120,4*idle))
+        self.total = None if first is None else first+min(900,max(120,4*idle))
         self.checkpoint,self.details = checkpoint,details
         self.started = monotonic()
         self.last = None
@@ -52,6 +109,8 @@ class ResponseWindow:
         if self.interrupted is not None:
             raise self.interrupted
         self.checkpoint()
+        if self.total is None:
+            return
         now = monotonic()
         last = self.last
         if now-self.started>=self.total:
@@ -75,6 +134,18 @@ class ResponseWindow:
         # No pooled sockets are reused by inference requests.
         if event in {"connection.connect_tcp.complete","connection.start_tls.complete"}:
             self.socket = info["return_value"].get_extra_info("socket")
+            # Stop can arrive during DNS/TCP/TLS setup before a socket is available.
+            # Do not send a cancelled request or block reading its response.
+            if self.interrupted is not None:
+                self.disconnect()
+                raise self.interrupted
+
+    def disconnect(self):
+        if self.socket is not None:
+            try:
+                self.socket.shutdown(SHUT_RDWR)
+            except OSError:
+                pass  # The peer already closed the response.
 
     def watch(self):
         while not self.finished.wait(.15):
@@ -83,25 +154,23 @@ class ResponseWindow:
             except Exception as error:
                 if not self.finished.is_set():
                     self.interrupted = error
-                    if self.socket is not None:
-                        try:
-                            self.socket.shutdown(SHUT_RDWR)
-                        except OSError:
-                            pass  # The peer already closed the response.
+                    self.disconnect()
                 return
 
     @contextmanager
     def monitor(self):
-        # A blocking header/body read otherwise prevents Stop and task deadlines from
-        # taking effect until the whole cold-start timeout elapses.
+        # Keep cancellation live even while the server has not sent headers.
         self.check()
-        worker = Thread(target=self.watch,name="visionagent-inference-timeout",daemon=True)
+        worker = Thread(target=self.watch,name="visionagent-request-watch",daemon=True)
         worker.start()
         try:
-            yield {"timeout":httpx.Timeout(max(self.first,self.idle),connect=min(5,self.first),write=min(30,self.first)),
-                   "extensions":{"trace":self.trace}}
+            timeout = None if self.first is None else httpx.Timeout(
+                max(self.first,self.idle),connect=min(5,self.first),write=min(30,self.first))
+            yield {"timeout":timeout,"extensions":{"trace":self.trace}}
             self.check()
         except httpx.TimeoutException as error:
+            if self.first is None:
+                raise InferenceError("transport_timeout",f"{self.model} · 网络连接超时，请检查服务和网络状态") from None
             if isinstance(error,(httpx.ConnectTimeout,httpx.PoolTimeout)):
                 raise self.error("connect",min(5,self.first)) from None
             if isinstance(error,httpx.WriteTimeout):
@@ -123,6 +192,10 @@ def timings(body):
 
 def provider_error(error,status=None):
     detail = str(error).lower()
+    if status in (408,504,524) or any(marker in detail for marker in (
+            "context deadline exceeded","timed out","timeout","time out")):
+        suffix = f"（HTTP {status}）" if status else ""
+        return InferenceError("provider_timeout","模型服务或网关主动结束了等待"+suffix+"，请检查服务日志或稍后重试",status)
     for markers,code,message in (
         (("stream_options","include_usage"),"stream_options","服务不支持流式用量参数"),
         (("does not support tools","tools are not supported"),"tools","所选模型不支持原生工具调用"),
@@ -133,9 +206,8 @@ def provider_error(error,status=None):
         (("runner process","runner crashed"),"runner","Ollama 推理进程中止"),
     ):
         if any(marker in detail for marker in markers):
-            break
-    else:
-        code,message = "provider","模型服务报告执行失败"
+            return InferenceError(code,message+(f"（HTTP {status}）" if status else ""),status)
+    code,message = "provider","模型服务报告执行失败"
     return InferenceError(code,message+(f"（HTTP {status}）" if status else ""),status)
 
 
@@ -171,6 +243,8 @@ def read_answer(response,ollama,streaming,on_chunk,checkpoint,details,raw_chunks
 
     def consume(body):
         nonlocal count,ended
+        if not isinstance(body,dict):
+            raise InferenceError("protocol","模型响应不是 JSON 对象")
         if body.get("error"):
             raise provider_error(body["error"])
         if ollama:
@@ -192,12 +266,22 @@ def read_answer(response,ollama,streaming,on_chunk,checkpoint,details,raw_chunks
             input_tokens,output_tokens = usage.get("prompt_tokens"),usage.get("completion_tokens")
             reason = choice.get("finish_reason")
             ended |= bool(reason)
+        if not isinstance(message,dict):
+            raise InferenceError("protocol","模型返回的消息字段无效")
+        if reason is not None and (not isinstance(reason,str) or reason not in (
+                "stop","length","max_tokens","content_filter","tool_calls","function_call")):
+            raise InferenceError("protocol","模型返回了无法确认的结束原因")
+        if reason in ("tool_calls","function_call") and tool_calls is None or not ollama and (
+                message.get("tool_calls") or message.get("function_call")):
+            raise InferenceError("unexpected_tools","模型返回了本次没有请求的工具调用")
         if reason:
             details["done_reason"] = reason
         if input_tokens is not None:
             details["input_tokens"] = input_tokens
         if output_tokens is not None:
             details["output_tokens"] = output_tokens
+        if reason=="content_filter":
+            raise InferenceError("filtered","模型服务过滤了回答正文，不能确认结果完整")
         reasoning = bool(message.get("thinking") or message.get("reasoning_content"))
         details["reasoning_present"] |= reasoning
         content = message.get("content")
@@ -219,7 +303,7 @@ def read_answer(response,ollama,streaming,on_chunk,checkpoint,details,raw_chunks
                 on_chunk(content)
 
     if streaming:
-        for line in response.iter_lines():
+        for line in response_lines(response,checkpoint):
             checkpoint()
             if not line:
                 continue
@@ -236,9 +320,7 @@ def read_answer(response,ollama,streaming,on_chunk,checkpoint,details,raw_chunks
         if not ended:
             raise InferenceError("interrupted","模型响应流中断，未收到正常结束标记")
     else:
-        if len(response.content)>1_000_000:
-            raise InferenceError("limit","模型响应超限")
-        body = response.json()
+        body = json.loads(bounded_body(response,1_000_000,checkpoint))
         consume(body)
         if not ollama and not ended:
             raise InferenceError("interrupted","外部模型没有返回结束原因")
@@ -254,11 +336,22 @@ class Profile(BaseModel):
     name: str = Field(default="",max_length=100,pattern=r"^[a-zA-Z0-9._:/-]*$")
     key: str = Field(default="",max_length=512,exclude=True,repr=False)
     supports_vision: bool | None = None
+    # Existing saved profiles also default to continuous waiting. Numeric limits
+    # remain available only when the user explicitly enables timed requests.
+    wait_until_done: bool = True
     timeout: int = Field(default=25,ge=3,le=600)
     first_timeout: int = Field(default=90,ge=3,le=600)
     temperature: float = Field(default=.1,ge=0,le=1)
     context_tokens: int = Field(default=4096,ge=1024,le=131072)
     tokens: int = Field(default=500,ge=64,le=8192)
+    input_usd_per_m: float | None = Field(default=None,ge=0,le=100000)
+    output_usd_per_m: float | None = Field(default=None,ge=0,le=100000)
+
+    @property
+    def first_limit(self):
+        if self.wait_until_done:
+            return None
+        return self.first_timeout if self.backend=="ollama" else self.timeout
 
     @model_validator(mode="after")
     def route(self):
@@ -283,11 +376,18 @@ class OCRProfile(BaseModel):
     model: Literal["rapidocr","off"] = "rapidocr"
 
 
+ROLES = ("text","vision","coding","embedding","rerank","expert")
+
+
 class ModelHub:
     CHAT_KEEP_SECONDS = 30
 
-    def __init__(self):
+    def __init__(self,store=None):
+        self.store = store
         self.text = Profile(backend="ollama",name="qwen3:1.7b")
+        self.embedding = Profile(backend="ollama",name="bge-m3:latest",context_tokens=1024)
+        self.rerank = Profile()
+        self.expert = Profile()
         self.vision = Profile(backend="ollama",name="qwen3-vl:2b",timeout=55,tokens=896)
         self.coding = Profile(backend="ollama",name="qwen2.5-coder:3b",tokens=1800,timeout=90,context_tokens=3072)
         self.grants = {}
@@ -298,26 +398,48 @@ class ModelHub:
         self._capabilities = {}
 
     def profile(self, role):
-        return self.vision if role=="vision" else self.coding if role=="coding" else self.text
+        if role not in ROLES:
+            raise ValueError("模型角色无效")
+        return getattr(self,role)
+
+    def record(self,profile,data,telemetry):
+        data = data | {"backend":profile.backend}
+        for key in ("input_tokens","output_tokens"):
+            if key in data and (type(data[key]) is not int or not 0<=data[key]<10**12):
+                data[key] = None
+        if profile.input_usd_per_m is not None and (profile.output_usd_per_m is not None or data.get("output_tokens")==0) and all(
+                data.get(key) is not None for key in ("input_tokens","output_tokens")):
+            data["cost_usd"] = (profile.input_usd_per_m*data["input_tokens"]+
+                                (profile.output_usd_per_m or 0)*data["output_tokens"])/1_000_000
+        if self.store:
+            self.store.record_model(data)
+        if telemetry:
+            telemetry(data)
 
     def granted(self,role,profile):
         return self.grants.get(role)==grant_binding(profile)
 
     @contextmanager
-    def session(self,checkpoint,queue_timeout):
-        deadline = monotonic()+queue_timeout
+    def reserve(self,checkpoint,queue_timeout=None):
+        """Serialize local model use with imports and isolated desktop evaluations."""
+        deadline = None if queue_timeout is None else monotonic()+queue_timeout
         checkpoint()
         while not self.lock.acquire(timeout=.15):
             checkpoint()
-            if monotonic()>=deadline:
+            if deadline is not None and monotonic()>=deadline:
                 raise InferenceError("timeout","模型正在处理其他请求，排队超时，请稍后再试")
         try:
             checkpoint()
-            with httpx.Client(timeout=5,trust_env=False,follow_redirects=False,
-                              limits=httpx.Limits(max_keepalive_connections=0)) as client:
-                yield client
+            yield
         finally:
             self.lock.release()
+
+    @contextmanager
+    def session(self,checkpoint,queue_timeout):
+        with self.reserve(checkpoint,queue_timeout),httpx.Client(
+                timeout=None if queue_timeout is None else 5,trust_env=False,follow_redirects=False,
+                limits=httpx.Limits(max_keepalive_connections=0)) as client:
+            yield client
 
     def main(self,selection):
         if not selection or selection=="auto":
@@ -325,78 +447,136 @@ class ModelHub:
         profile = self.text
         base = profile.base if profile.backend=="ollama" else "http://127.0.0.1:11434"
         return Profile(backend="ollama",base=base,name=selection,timeout=profile.timeout,first_timeout=profile.first_timeout,
-                       temperature=profile.temperature,tokens=profile.tokens,context_tokens=profile.context_tokens)
+                       wait_until_done=profile.wait_until_done,temperature=profile.temperature,
+                       tokens=profile.tokens,context_tokens=profile.context_tokens)
 
     @staticmethod
-    def local_models(client,base):
-        response = client.get(base.rstrip("/")+"/api/tags")
-        response.raise_for_status()
-        return {row["name"]:row.get("digest","") for row in response.json()["models"]
+    def control_request(client,method,url,checkpoint=None,**kwargs):
+        # Dropdown discovery and application shutdown are bounded. Requests that
+        # gate inference must stay cancellable even on a very busy Ollama server.
+        if checkpoint is None:
+            return client.request(method,url,**kwargs)
+        window = ResponseWindow("Ollama",None,None,checkpoint,{})
+        with window.monitor() as options:
+            return client.request(method,url,**kwargs,**options)
+
+    def local_models(self,client,base,checkpoint=None):
+        response = self.control_request(client,"GET",base.rstrip("/")+"/api/tags",checkpoint)
+        return {row["name"]:row.get("digest","") for row in ollama_metadata(response,"tags")
                 if row.get("name") and row.get("size",0)>0 and not row.get("remote_host") and
                 not row["name"].endswith(":cloud")}
 
-    def capabilities(self,client,base,name,digest):
+    def capabilities(self,client,base,name,digest,checkpoint=None):
         key = (base,name,digest)
         if digest and key in self._capabilities:
             return self._capabilities[key]
-        response = client.post(base.rstrip("/")+"/api/show",json={"model":name},timeout=3)
-        response.raise_for_status()
-        values = frozenset(response.json().get("capabilities",[]))
+        response = self.control_request(client,"POST",base.rstrip("/")+"/api/show",checkpoint,json={"model":name})
+        values = ollama_metadata(response,"show")
         if digest:
             if len(self._capabilities)>=128:
                 self._capabilities.clear()
             self._capabilities[key] = values
         return values
 
-    def embedding_digest(self):
-        base = self.main("qwen3:1.7b").base
-        try:
-            with httpx.Client(timeout=2,trust_env=False,follow_redirects=False) as client:
-                models = self.local_models(client,base)
-            if digest := models.get("bge-m3:latest"):
-                return base,digest
-        except (httpx.HTTPError,KeyError,TypeError,ValueError):
-            pass
-        raise ModelError("本地 Embedding 模型 bge-m3 不可用")
-
-    def embed(self, texts, checkpoint, telemetry):
-        base = self.main("qwen3:1.7b").base
-        name = "bge-m3:latest"
-        first = self.text.first_timeout
-        with self.session(checkpoint,first) as client:
+    def embedding_digest(self,checkpoint=lambda:None,*,external=False):
+        profile = self.embedding
+        if profile.backend=="openai":
+            if external and self.granted("embedding",profile):
+                return profile.base,"external:"+profile.name
+            raise ModelError("外部向量模型未获得此数据的授权")
+        if profile.backend=="ollama":
             try:
-                self.release_previous(base,name,checkpoint)
-            except httpx.HTTPError as error:
-                raise ModelError("本地模型释放状态暂时不可用") from error
+                with httpx.Client(timeout=2,trust_env=False,follow_redirects=False) as client:
+                    control = checkpoint if profile.wait_until_done else None
+                    models = self.local_models(client,profile.base,control)
+                    if digest := models.get(profile.name):
+                        capabilities = self.capabilities(client,profile.base,profile.name,digest,control)
+                        if capabilities and "embedding" not in capabilities:
+                            raise ModelError(f"{profile.name} 未声明向量能力，请选择 Embedding 模型")
+                        return profile.base,digest
+            except ModelError:
+                raise
+            except (httpx.HTTPError,KeyError,TypeError,ValueError):
+                pass
+        raise ModelError("向量模型未开启或本机不可用")
+
+    def embed(self,texts,checkpoint,telemetry,*,external=False,knowledge=False):
+        from math import isfinite
+        from .policy import Origin, inspect
+        profile = self.embedding
+        base,name = profile.base.rstrip("/"),profile.name
+        if not texts or len(texts)>64 or any(not isinstance(t,str) or len(t)>4096 for t in texts):
+            raise ModelError("向量输入批次或长度超出预算")
+        local = profile.backend=="ollama"
+        if profile.backend=="off":
+            raise ModelError("向量模型已关闭")
+        if not local:
+            if not external or not self.granted("embedding",profile) or not all(
+                    inspect(Origin.DOCUMENT if knowledge else Origin.USER,t,
+                            destination="knowledge_service" if knowledge else "external",
+                            approved=bool(self.grants.get("knowledge")) if knowledge else True).allowed for t in texts):
+                raise ModelError("向量请求含敏感信息或未经授权")
+        originals = texts
+        texts = list(dict.fromkeys(originals))
+        positions = {text:i for i,text in enumerate(texts)}
+        first = profile.first_limit
+        with self.session(checkpoint,first) as client:
+            if not local and (not self.granted("embedding",profile) or knowledge and not self.grants.get("knowledge")):
+                raise ModelError("外部向量授权已撤销")
+            if local:
+                try:
+                    self.release_previous(base,name,checkpoint,wait=first is None)
+                except httpx.HTTPError as error:
+                    raise ModelError("本地模型释放状态暂时不可用") from error
             checkpoint()
             started = monotonic()
             details = {"role":"embedding","model":name,"status":"failed"}
-            telemetry(details | {"status":"running","started":time(),"first_timeout":first})
-            window = ResponseWindow(name,first,self.text.timeout,checkpoint,details)
+            if telemetry:
+                telemetry(details | {"status":"running","started":time(),"first_timeout":first})
+            window = ResponseWindow(name,first,profile.timeout,checkpoint,details)
             try:
-                self._last_local = (base,name)
-                with window.monitor() as options:
-                    response = client.post(base+"/api/embed",json={
-                        "model":name,"input":texts,"keep_alive":0,"truncate":False,
-                        "options":{"num_ctx":1024}},**options)
-                response.raise_for_status()
-                result = response.json()
-                vectors = result["embeddings"]
+                path = "/api/embed" if local else "/embeddings"
+                headers = {} if local else {"Authorization":"Bearer "+profile.key}
+                body = {"model":name,"input":texts}
+                if local:
+                    self._last_local = (base,name)
+                    body.update(keep_alive=f"{self.CHAT_KEEP_SECONDS}s",truncate=False,options={"num_ctx":min(profile.context_tokens,4096)})
+                with window.monitor() as options,client.stream("POST",base+path,json=body,headers=headers,**options) as response:
+                    if response.is_error:
+                        raw = bounded_body(response,4096,window.check,prefix=True)
+                        raise provider_error(raw.decode("utf-8","replace"),response.status_code)
+                    result = json.loads(bounded_body(response,16*1024*1024,window.check))
+                if not isinstance(result,dict) or not isinstance(result.get("usage") or {},dict):
+                    raise InferenceError("protocol","向量服务的响应格式无效")
+                if result.get("error"):
+                    raise provider_error(result["error"])
+                if local:
+                    vectors = result["embeddings"]
+                    count = result.get("prompt_eval_count")
+                else:
+                    rows = sorted(result["data"],key=lambda r:r["index"])
+                    if [r["index"] for r in rows]!=list(range(len(texts))):
+                        raise ModelError("向量返回顺序无效")
+                    vectors = [r["embedding"] for r in rows]
+                    count = (result.get("usage") or {}).get("prompt_tokens")
                 if not isinstance(vectors,list) or len(vectors)!=len(texts) or not all(
-                        isinstance(vector,list) and vector for vector in vectors):
-                    raise ModelError("Embedding 返回的向量数与输入不一致")
-                details.update(status="completed",input_tokens=result.get("prompt_eval_count"),output_tokens=0,
-                               inputs=len(texts),**timings(result))
+                    isinstance(v,list) and 0<len(v)<=8192 and len(v)==len(vectors[0]) and
+                    all(type(x) in (int,float) and isfinite(x) and abs(x)<1e10 for x in v) and any(v) for v in vectors):
+                    raise ModelError("向量返回维度或数值无效")
                 checkpoint()
-                return vectors
-            except InferenceError as error:
-                details["error_code"] = error.code
+                details.update(status="completed",input_tokens=count,output_tokens=0,inputs=len(texts),
+                               requested_inputs=len(originals),**timings(result))
+                return [vectors[positions[text]].copy() for text in originals]
+            except ModelError as error:
+                details["error_code"] = getattr(error,"code","embedding")
                 raise
-            except (httpx.HTTPError,KeyError,TypeError,ValueError) as error:
+            except (httpx.HTTPError,KeyError,TypeError,ValueError,OverflowError,RecursionError) as error:
                 details["error_code"] = type(error).__name__
-                raise ModelError("本地 Embedding 请求失败") from None
+                raise ModelError("向量服务请求失败："+type(error).__name__) from None
             finally:
-                telemetry(details | {"ms":round((monotonic()-started)*1000)})
+                if local:
+                    self._chat_expires = monotonic()+self.CHAT_KEEP_SECONDS
+                self.record(profile,details | {"ms":round((monotonic()-started)*1000)},telemetry)
 
     def local_choices(self):
         base = self.main("qwen3:1.7b").base
@@ -412,17 +592,18 @@ class ModelHub:
                     names.append(name)
             return sorted(names)
 
-    def supports_image(self,profile,dedicated=False):
+    def supports_image(self,profile,dedicated=False,*,checkpoint=lambda:None):
         if profile.backend=="off":
             return False
         if profile.backend=="openai":
             return profile.supports_vision if profile.supports_vision is not None else dedicated
         try:
+            watch = checkpoint if profile.wait_until_done else None
             with httpx.Client(timeout=min(5,profile.timeout),trust_env=False) as client:
-                models = self.local_models(client,profile.base)
+                models = self.local_models(client,profile.base,watch)
                 if profile.name not in models:
                     raise ModelError(f"Ollama 中未安装 {profile.name}")
-                return "vision" in self.capabilities(client,profile.base,profile.name,models[profile.name])
+                return "vision" in self.capabilities(client,profile.base,profile.name,models[profile.name],watch)
         except (httpx.HTTPError,TypeError,KeyError):
             raise ModelError("无法读取本地模型能力，请确认 Ollama 正在运行") from None
 
@@ -432,24 +613,26 @@ class ModelHub:
         from .desktop import ocr
         return ocr(image)
 
-    def release_previous(self,base,name,checkpoint):
+    def release_previous(self,base,name,checkpoint,*,wait=False):
         previous = self._last_local
         if not previous or previous==(base,name):
             return
         old_base,old_name = previous
+        watch = checkpoint if wait else None
         with httpx.Client(timeout=5,trust_env=False) as client:
-            for _ in range(20):
+            attempts = 0
+            while wait or attempts<20:
+                attempts += 1
                 checkpoint()
-                response = client.get(old_base+"/api/ps")
-                response.raise_for_status()
-                if not any(row.get("name")==old_name for row in response.json()["models"]):
+                response = self.control_request(client,"GET",old_base+"/api/ps",watch)
+                if not any(row["name"]==old_name for row in ollama_metadata(response,"ps")):
                     self._chat_expires = 0
                     self._last_local = None
                     return
                 if self._chat_expires>monotonic():
                     # Release only our short chat lease before loading a different model.
-                    client.post(old_base+"/api/generate",json={"model":old_name,"stream":False,
-                                                              "keep_alive":0}).raise_for_status()
+                    self.control_request(client,"POST",old_base+"/api/generate",watch,json={
+                        "model":old_name,"stream":False,"keep_alive":0}).raise_for_status()
                     self._chat_expires = 0
                 sleep(.25)
         raise ModelError(f"{old_name} 尚未释放显存，请稍后重试")
@@ -466,8 +649,8 @@ class ModelHub:
         finally:
             self.lock.release()
 
-    def analyze_images(self,main,goal,items,*,allow_image=False,allow_text=False,history="",
-                       checkpoint=lambda:None,telemetry=None):
+    def analyze_images(self,main,goal,items,*,allow_image=False,allow_text=False,history="",image_scope=None,
+                       checkpoint=lambda:None,telemetry=None,evidence_check=None):
         failures = []
         seen = set()
         for profile,dedicated in ((main,False),(self.vision,True)):
@@ -475,7 +658,7 @@ class ModelHub:
             if identity in seen:
                 continue
             try:
-                if not self.supports_image(profile,dedicated):
+                if not self.supports_image(profile,dedicated,checkpoint=checkpoint):
                     if dedicated:
                         failures.append(f"{profile.name or '专用视觉模型'}：视觉能力不可用或配置已关闭")
                     continue
@@ -490,18 +673,21 @@ class ModelHub:
                     data += "\nPrevious image conversation for reference:\n"+history
                 try:
                     evidence = self.request("vision",instruction,data,images=[image for _,image in items],
-                        external=allow_image,profile_override=profile,checkpoint=checkpoint,telemetry=telemetry)
+                        external=allow_image,profile_override=profile,checkpoint=checkpoint,telemetry=telemetry,
+                        image_scope=image_scope)
                 except InferenceError as failure:
                     if len(items)==1 or failure.code not in {"image","context","length","empty","reasoning_only"}:
                         raise
                     # Providers differ in multi-image support. Preserve every image and its label.
                     evidence = "\n".join(f"{name}："+self.request("vision",instruction,
                         f"Current question: {goal}",image=image,external=allow_image,
-                        profile_override=profile,checkpoint=checkpoint,telemetry=telemetry)
+                        profile_override=profile,checkpoint=checkpoint,telemetry=telemetry,image_scope=image_scope)
                         for name,image in items)
             except ModelError as failure:
                 failures.append(f"{profile.name or '模型'}：{failure}")
                 continue
+            if evidence_check:
+                evidence_check(evidence)
             if dedicated and profile!=main and main.backend=="ollama":
                 try:
                     data = json.dumps({"question":goal,"visual_evidence":evidence[:4800],
@@ -521,7 +707,7 @@ class ModelHub:
 
     def request(self, role, instruction, data="", *, image=None, images=None, schema=None, external=False, profile_override=None,
                 on_chunk=None, checkpoint=lambda:None, telemetry=None, trace=None,
-                functions=None, history=(), reuse=False):
+                functions=None, history=(), reuse=False, image_scope=None):
         profile = profile_override or self.profile(role)
         inputs = list(images or ([image] if image is not None else []))
         if profile.backend=="off":
@@ -535,13 +721,22 @@ class ModelHub:
             if not external or not self.granted(role,profile):
                 raise ModelError("请先在设置授权当前外部模型")
             check_prompt(data)
+            from .policy import sensitive, suspicious
+            if suspicious(data) or sensitive(data):
+                raise ModelError("外部模型请求包含敏感信息或可疑指令，已阻止发送")
         local_vision = bool(ollama and inputs)
-        first = profile.first_timeout if ollama else profile.timeout
+        first = profile.first_limit
         # Locally collect structured output as a stream too. Only complete, validated
         # JSON reaches the caller. Native tool calls retain the single-message protocol.
         streaming = bool(on_chunk) or ollama and not functions
 
         def exchange(client,url,headers,payload):
+            if not ollama and (not self.granted(role,profile) or role=="rerank" and data and not self.grants.get("knowledge")):
+                raise ModelError("外部服务授权已撤销")
+            if not ollama and inputs:
+                from .model_access import vision_scope
+                if not vision_scope(self.grants,image_scope):
+                    raise ModelError("图片目录授权已更改，已阻止发送")
             tick = monotonic()
             details = {"reasoning_present":False,"visible_chars":0}
             calls = [] if functions else None
@@ -557,10 +752,8 @@ class ModelHub:
             try:
                 with window.monitor() as options,client.stream("POST",url,headers=headers,json=payload,**options) as response:
                     if response.is_error:
-                        response.read()
-                        raise provider_error(response.text[:4096],response.status_code)
-                    if not streaming:
-                        response.read()
+                        raw = bounded_body(response,4096,window.check,prefix=True)
+                        raise provider_error(raw.decode("utf-8","replace"),response.status_code)
                     content = read_answer(response,ollama,streaming,on_chunk,window.check,details,raw_chunks,calls,
                                           progress=window.progress)
                 reason = details.get("done_reason")
@@ -581,8 +774,6 @@ class ModelHub:
                 if not content:
                     if details["reasoning_present"]:
                         raise InferenceError("reasoning_only","模型只返回了思考内容，没有生成回答正文")
-                    if reason=="content_filter":
-                        raise InferenceError("filtered","模型服务过滤了回答正文")
                     raise InferenceError("empty","模型已结束生成，但 message.content 为空")
                 if schema:
                     fence = chr(96)*3
@@ -597,32 +788,35 @@ class ModelHub:
             except InferenceError as error:
                 details["error_code"] = error.code
                 raise
-            except (json.JSONDecodeError,KeyError,TypeError,IndexError,AttributeError):
+            except (json.JSONDecodeError,KeyError,TypeError,IndexError,AttributeError,UnicodeError,RecursionError):
                 details["error_code"] = "protocol"
                 raise InferenceError("protocol","模型返回了无效 JSON 或响应分片") from None
             except httpx.RemoteProtocolError:
                 details["error_code"] = "interrupted"
                 raise InferenceError("interrupted","模型连接在完成回答前断开") from None
+            except httpx.HTTPError as error:
+                details["error_code"] = type(error).__name__
+                raise
             finally:
                 if trace:
                     trace({"instruction":instruction,"input":data,"schema":schema,"output":"".join(raw_chunks),
                            "model":profile.name,"context_tokens":profile.context_tokens,"max_tokens":profile.tokens,
                            "options":dict(payload.get("options",{})),"status":status} | details)
-                if telemetry:
-                    telemetry(details | {"status":status,"role":role,"model":profile.name,
-                                         "ms":round((monotonic()-tick)*1000)})
+                self.record(profile,details | {"status":status,"role":role,"model":profile.name,
+                                           "ms":round((monotonic()-tick)*1000)},telemetry)
 
         try:
             with self.session(checkpoint,first) as client:
                 base = profile.base.rstrip("/")
                 headers = {} if ollama else {"Authorization":"Bearer "+profile.key}
                 if ollama:
-                    local_models = self.local_models(client,base)
+                    watch = checkpoint if first is None else None
+                    local_models = self.local_models(client,base,watch)
                     if profile.name not in local_models:
                         raise ModelError("Ollama 中没有已安装的指定本地模型")
-                    if functions and "tools" not in self.capabilities(client,base,profile.name,local_models[profile.name]):
+                    if functions and "tools" not in self.capabilities(client,base,profile.name,local_models[profile.name],watch):
                         raise InferenceError("tools","本机模型未声明工具调用能力")
-                    self.release_previous(base,profile.name,checkpoint)
+                    self.release_previous(base,profile.name,checkpoint,wait=first is None)
                 message = {"role":"user","content":data or 'Return {"ok": true}.'}
                 if inputs:
                     batch = []
@@ -649,7 +843,7 @@ class ModelHub:
                     context = min(4096,max(3072,profile.context_tokens)) if local_vision else profile.context_tokens
                     if functions:
                         payload["tools"] = functions
-                    chat = bool(on_chunk and role=="text" and not inputs and not schema)
+                    chat = bool(on_chunk and role in {"text","expert"} and not inputs and not schema)
                     keep = f"{self.CHAT_KEEP_SECONDS}s" if chat else "2s" if functions and reuse else 0
                     payload.update(keep_alive=keep,think=False,options={
                         "temperature":profile.temperature,"num_predict":budget,"num_ctx":context})

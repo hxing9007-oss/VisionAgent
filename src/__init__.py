@@ -1,1 +1,1 @@
-"""MM-TrustGuard recognition and experiment components."""
+"""VisionAgent desktop application and local Agent services."""

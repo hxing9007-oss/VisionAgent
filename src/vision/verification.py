@@ -31,6 +31,19 @@ def tool_result(step,result,ctx,previous_records):
     verified = result.get("verified")
     if type(verified) is not bool:
         raise ValueError(f"{name} 缺少有效的验证标记")
+    if name in {"call_mcp","search_knowledge"}:
+        if not result.get("summary") or not verified or len(ctx.records)!=previous_records+1:
+            raise ValueError("检索或外部工具未返回有效资料")
+        if name=="search_knowledge":
+            if not result.get("citations"):
+                raise ValueError("检索没有返回来源，无法验证")
+            for index,item in enumerate(result["citations"],1):
+                if item["index"]!=index or not all(item.get(k) for k in ("name","location","excerpt","document")):
+                    raise ValueError("检索来源缺少文件、位置或原文")
+        elif args.get("target") and (result.get("file")!=args["target"] or args["target"] not in ctx.artifacts
+                or not ctx.workspace.at(args["target"]).is_file()):
+            raise ValueError("MCP 报告未通过本地发布校验")
+        return True
     if name in {"describe_image","describe_images"}:
         if not result.get("summary") or result.get("vision_outcome") not in {"understood","ocr_only"}:
             raise ValueError("视觉模型没有返回可用识别结果")

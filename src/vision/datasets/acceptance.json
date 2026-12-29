@@ -1,0 +1,332 @@
+{
+  "version": 1,
+  "intents": [
+    {
+      "prompt": "什么是自注意力机制？",
+      "actions": [],
+      "tools": []
+    },
+    {
+      "prompt": "请列出授权目录的文件清单",
+      "actions": [
+        "inventory"
+      ],
+      "tools": [
+        "list_files"
+      ],
+      "primary": "inventory"
+    },
+    {
+      "prompt": "查找重复文件",
+      "actions": [
+        "duplicates"
+      ],
+      "tools": [
+        "find_duplicates"
+      ],
+      "primary": "duplicates"
+    },
+    {
+      "prompt": "读取文档并提取正文",
+      "files": [
+        "project.docx"
+      ],
+      "actions": [
+        "documents"
+      ],
+      "tools": [
+        "read_document"
+      ],
+      "args": [
+        {
+          "name": "project.docx"
+        }
+      ],
+      "primary": "documents"
+    },
+    {
+      "prompt": "请总结附件并生成 Excel 报告",
+      "files": [
+        "project.docx"
+      ],
+      "actions": [
+        "documents",
+        "reports"
+      ],
+      "tools": [
+        "read_document",
+        "export_report"
+      ],
+      "args": [
+        {
+          "name": "project.docx"
+        },
+        {
+          "kind": "xlsx",
+          "sources": [
+            "project.docx"
+          ]
+        }
+      ],
+      "primary": "reports"
+    },
+    {
+      "prompt": "创建 Word 文档：测试内容",
+      "actions": [
+        "create_word"
+      ],
+      "tools": [
+        "write_word"
+      ],
+      "args": [
+        {
+          "body": "测试内容"
+        }
+      ],
+      "primary": "create_word"
+    },
+    {
+      "prompt": "分类并复制文件",
+      "files": [
+        "intake.csv"
+      ],
+      "actions": [
+        "organize"
+      ],
+      "tools": [
+        "copy_file"
+      ],
+      "args": [
+        {
+          "name": "intake.csv"
+        }
+      ],
+      "primary": "organize"
+    },
+    {
+      "prompt": "识别图片中是什么物体",
+      "files": [
+        "image.png"
+      ],
+      "actions": [
+        "images"
+      ],
+      "tools": [
+        "describe_image"
+      ],
+      "args": [
+        {
+          "name": "image.png"
+        }
+      ],
+      "primary": "images"
+    },
+    {
+      "prompt": "分析这两张照片",
+      "files": [
+        "image.png",
+        "image2.png"
+      ],
+      "actions": [
+        "images"
+      ],
+      "tools": [
+        "describe_images"
+      ],
+      "primary": "images"
+    },
+    {
+      "prompt": "先列出文件清单再查找重复文件",
+      "actions": [
+        "duplicates",
+        "inventory"
+      ],
+      "tools": [
+        "list_files",
+        "find_duplicates"
+      ],
+      "primary": "duplicates"
+    },
+    {
+      "prompt": "根据知识库查询玄鸟工程验收日期",
+      "actions": [
+        "knowledge"
+      ],
+      "tools": [
+        "search_knowledge"
+      ],
+      "primary": "knowledge"
+    },
+    {
+      "prompt": "请在授权窗口填写表单",
+      "window": true,
+      "files": [
+        "intake.csv"
+      ],
+      "actions": [
+        "fill"
+      ],
+      "tools": [
+        "fill_form"
+      ],
+      "primary": "fill"
+    },
+    {
+      "prompt": "打开授权窗口的帮助菜单",
+      "window": true,
+      "actions": [
+        "control"
+      ],
+      "tools": [
+        "control_window"
+      ],
+      "primary": "control"
+    },
+    {
+      "prompt": "观察软件界面",
+      "window": true,
+      "actions": [
+        "observe"
+      ],
+      "tools": [
+        "observe_window"
+      ],
+      "primary": "observe"
+    },
+    {
+      "prompt": "列出已打开的应用名称",
+      "actions": [
+        "desktop_apps"
+      ],
+      "tools": [
+        "list_desktop_apps"
+      ],
+      "primary": "desktop_apps"
+    }
+  ],
+  "documents": {
+    "玄鸟纪要.txt": "玄鸟工程的验收日期为 2026 年 5 月 21 日。现场负责人为林清，报告使用蓝色封面。",
+    "澄海.md": "澄海试验站使用太阳能供电，储能电池容量为 18 千瓦时。观测温度在零下十度以上。",
+    "西站.txt": "西站的夜班接驳车从西广场发车，末班时间 22 点。每班可乘坐 30 人。",
+    "东站.txt": "东站的夜班接驳车从东广场发车，末班时间 23 点。每班可乘坐 40 人。",
+    "云杉.txt": "云杉项目的验收日期为 2026 年 6 月 11 日。主要研究目标是树木生长与土壤水分。",
+    "图书馆.txt": "雨花图书馆开放时间为周二到周日，图书借期为二十八天。周一闭馆。",
+    "水样.txt": "清泉实验室水样编号为 QS815，冷藏保存期限为 48 小时。",
+    "涂料.txt": "室内涂料样品的颜色为琥珀色，样品编号为 SX213。"
+  },
+  "questions": [
+    [
+      "玄鸟工程验收日期",
+      [
+        "玄鸟纪要.txt"
+      ]
+    ],
+    [
+      "澄海试验站采用什么供电方式",
+      [
+        "澄海.md"
+      ]
+    ],
+    [
+      "对比两站夜班接驳车末班时间",
+      [
+        "西站.txt",
+        "东站.txt"
+      ]
+    ],
+    [
+      "雨花图书馆哪天闭馆",
+      [
+        "图书馆.txt"
+      ]
+    ],
+    [
+      "水样 QS815 可以保存多久",
+      [
+        "水样.txt"
+      ]
+    ],
+    [
+      "哪些资料提到了验收日期",
+      [
+        "云杉.txt",
+        "玄鸟纪要.txt"
+      ]
+    ],
+    [
+      "样品 SX213 的颜色是什么",
+      [
+        "涂料.txt"
+      ]
+    ],
+    [
+      "西站每班车可乘坐多少人",
+      [
+        "西站.txt"
+      ]
+    ],
+    [
+      "哪里做了乔木生长和含水量的研究",
+      [
+        "云杉.txt"
+      ]
+    ],
+    [
+      "太阳能供电的储能电池容量",
+      [
+        "澄海.md"
+      ]
+    ],
+    [
+      "公共阅读场馆什么时候不营业？",
+      [
+        "图书馆.txt"
+      ]
+    ],
+    [
+      "以日光作为设备能源的是哪处观测点？",
+      [
+        "澄海.md"
+      ]
+    ],
+    [
+      "对比两个交通枢纽的晚间班次与载客人数",
+      [
+        "东站.txt",
+        "西站.txt"
+      ]
+    ],
+    [
+      "谁负责现场，封皮用什么颜色？",
+      [
+        "玄鸟纪要.txt"
+      ]
+    ],
+    [
+      "实验室的液体标本能在冰箱里放几天？",
+      [
+        "水样.txt"
+      ]
+    ],
+    [
+      "房间墙面用的漆是什么色号？",
+      [
+        "涂料.txt"
+      ]
+    ]
+  ],
+  "models": [
+    {
+      "prompt": "把 17 加 26 的结果作为 JSON 整数写入 answer 字段。",
+      "expected": 43
+    },
+    {
+      "prompt": "资料中春季新增 12 件，夏季新增 19 件。只将夏季新增件数作为整数写入 answer。",
+      "expected": 19
+    },
+    {
+      "prompt": "从记录「已归档 14 条，待确认 6 条，已关闭 9 条」中提取待确认数量，写入整数 answer。",
+      "expected": 6
+    }
+  ]
+}

@@ -10,7 +10,7 @@ from io import BytesIO
 
 from src.vision.api import make_app
 from src.vision.documents import artifact_bytes
-from src.vision.engine import Agent, Request
+from src.vision.engine import Agent
 from src.vision.evaluation import create_demo, execute, preview, wait_for
 from src.vision.model import ModelError, ModelHub, Profile
 from src.vision.store import Store
@@ -94,7 +94,7 @@ class RoutingTests(unittest.TestCase):
         from types import SimpleNamespace
         from src.vision.tools import TOOLS, step
         from uuid import uuid4
-        ctx = SimpleNamespace(task=uuid4().hex,stop=lambda:None)
+        ctx = SimpleNamespace(task=uuid4().hex,stop=lambda:None,authorized=None,approved=True,goal="批准测试调用")
         raw = step("list_files",{},"列出文件")
         read = TOOLS["list_files"]
         with patch.dict(TOOLS,{"list_files":replace(read,handler=lambda *_:None)}):
@@ -317,7 +317,7 @@ class ModelBoundaries(unittest.TestCase):
         self.assertEqual(select("请查看这张截图",["report/screen.png"],"some_window")[0],["images"])
         hub = ModelHub()
         remote = Profile(backend="openai",base="https://example.test/v1",name="text",key="example")
-        with patch.object(hub,"supports_image",side_effect=lambda _profile,dedicated=False:dedicated), \
+        with patch.object(hub,"supports_image",side_effect=lambda _profile,dedicated=False,**kwargs:dedicated), \
                 patch.object(hub,"request",return_value="observed image") as call:
             answer,model,_ = hub.analyze_images(remote,"描述",[("screen.png",object())],allow_image=True)
             self.assertEqual((answer,model),("observed image",hub.vision.name))

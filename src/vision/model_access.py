@@ -13,7 +13,7 @@ SENSITIVE = re.compile(
     r"(?i)(?:\bbearer\s+\S+|(?:api[_ -]?key|password|secret|authorization|bearer|"
     r"(?:access|refresh)[_ -]?token|身份证|银行卡|密码|密钥)"
     r"(?:\\?[\"'])?\s*[:=：是]\s*\S+|\bsk-[\w-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY|"
-    r"\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b\d{11,19}[xX]?\b|[A-Z]:[\\/]|\\\\[^\\]+\\)"
+    r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b\d{11,19}[xX]?\b|[A-Z]:[\\/]|\\\\[^\\]+\\)"
 )
 
 
@@ -22,6 +22,10 @@ class Grant(BaseModel):
     text: bool = False
     vision: bool = False
     coding: bool = False
+    embedding: bool = False
+    rerank: bool = False
+    expert: bool = False
+    knowledge: bool = False
     image_root: str = Field(default="",max_length=300)
 
 

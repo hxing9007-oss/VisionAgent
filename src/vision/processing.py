@@ -123,7 +123,7 @@ def pptx_units(path,images,progress,max_pages,coverage):
             relations = package_relations(package,part)
             tree = fromstring(package.read(part))
 
-            def picture(node):
+            def picture(node,relations=relations):
                 return images(lambda:package_picture(package,relations,node))
 
             def blocks(node):
@@ -189,6 +189,26 @@ def table_rows(path, limit=None, columns=50):
     try:
         sheet = book.worksheets[0]
         yield from islice(sheet.iter_rows(max_col=min(columns,sheet.max_column or columns),values_only=True),limit)
+    finally:
+        book.close()
+
+
+def sheet_units(path,stop,coverage):
+    from openpyxl import load_workbook
+    from .documents import check_archive
+    check_archive(path)
+    book = load_workbook(path,read_only=True,data_only=True,keep_links=False)
+    try:
+        for sheet in book.worksheets:
+            for line,row in enumerate(sheet.iter_rows(values_only=True,max_col=min(sheet.max_column or 128,128)),1):
+                stop()
+                cells = [str(v)[:2000] if v is not None else "" for v in row]
+                if any(s.strip() for s in cells):
+                    coverage["sheet"] = sheet.title
+                    coverage["line"] = line
+                    if (sheet.max_column or 0)>128 or any(len(str(v))>2000 for v in row):
+                        coverage["truncated"] = True
+                    yield "table"," | ".join(cells)
     finally:
         book.close()
 
@@ -295,7 +315,7 @@ def pdf_units(path,stop,progress,max_pages,coverage,images):
                     for _,_,value in sorted(blocks,key=lambda block:(-round(block[0]/4),block[1])):
                         if isinstance(value,str):
                             yield ("table" if " | " in value else "text"),value
-                        elif block := images(lambda:embedded_image(value)):
+                        elif block := images(lambda value=value:embedded_image(value)):
                             yield block
             progress(index+1,total,"页")
         if total>max_pages:
@@ -328,7 +348,7 @@ def excerpt(batch, rich=False):
 
 def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
             ocr_pages=24, max_batches=4096, batch_size=4096, max_model_batches=12,
-            model=None, recognize=None, vision=None, detail=lambda _:None):
+            model=None, recognize=None, vision=None, detail=lambda _:None, capture=None, screen=None):
     """Process bounded input windows and reduce each into representative excerpts."""
     suffix = path.suffix.lower()
     table = {"rows":0,"headers":[],"numbers":{}}
@@ -405,12 +425,14 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
 
     if suffix==".pdf":
         units = pdf_units(path,stop,progress,max_pages,coverage,pictures)
-    elif suffix in {".txt",".md"}:
+    elif suffix in {".txt",".md",".markdown"}:
         units = (("text",text) for text in text_units(path))
     elif suffix==".docx":
         units = docx_units(path,pictures)
     elif suffix==".pptx":
         units = pptx_units(path,pictures,progress,max_pages,coverage)
+    elif suffix==".xlsx" and capture:
+        units = sheet_units(path,stop,coverage)
     elif suffix in {".csv",".xlsx"}:
         units = table_units()
     else:
@@ -418,6 +440,7 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
     # Retain bounded, typed excerpts only. Never keep a whole file or image in the plan.
     first_blocks, last_blocks = {}, deque(maxlen=4)
     markers = deque()
+    to_capture = deque()
     block_count = consumed = 0
     last_page = None
     first, last = [], deque(maxlen=3)
@@ -426,6 +449,19 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
     characters = 0
     model_count = 0
     fallback = False
+    isolated = 0
+
+    def capture_accepted(final=False):
+        # Decoding and PDF/Office parsing can read ahead of the batch budget.
+        # Publish a unit only after it was consumed, clipping the very last one.
+        while to_capture:
+            start,kind,unit,page,sheet,line = to_capture[0]
+            count = consumed-start
+            if count<len(unit) and not final:
+                break
+            to_capture.popleft()
+            if count>0:
+                capture(kind,unit[:count],page,sheet,line)
 
     def accept(batch):
         nonlocal title, characters, model_count, fallback, block_count, consumed, last_page
@@ -460,6 +496,8 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
             if kind in {"ocr","vision"}:
                 tagged.append("[OCR] " if kind=="ocr" else "[视觉模型] ")
         consumed += len(batch)
+        if capture:
+            capture_accepted()
         if not title and batch.strip():
             title = batch.strip().splitlines()[0].strip("# ")[:100]
         batch = "".join(tagged)+batch[offset:]
@@ -492,10 +530,15 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
                 coverage["truncated"] = True
                 break
             page = coverage["processed"] if coverage["unit"]=="页" else None
+            if screen and not screen(kind,unit):
+                isolated += 1
+                continue
+            if capture:
+                to_capture.append((consumed+len(pending),kind,unit,page,coverage.get("sheet"),coverage.get("line")))
             if value := unit.lstrip():
                 end = consumed+len(pending)+len(unit)
                 markers.append((end-len(value),end,kind,page))
-            pending += unit if suffix in {".txt",".md"} else unit+"\n"
+            pending += unit if suffix in {".txt",".md",".markdown"} else unit+"\n"
             while len(pending)>=batch_size and coverage["batches"]<max_batches:
                 boundary = pending.rfind("\n",batch_size//2,batch_size+1)
                 boundary = boundary+1 if boundary>=0 else batch_size
@@ -506,9 +549,13 @@ def analyze(path, *, stop=lambda:None, progress=lambda *_:None, max_pages=250,
                 break
         if pending and coverage["batches"]<max_batches:
             accept(pending)
+        if capture:
+            capture_accepted(final=True)
     finally:
         units.close()
     flags = image_errors[:]
+    if isolated:
+        flags.append(f"已隔离 {isolated} 个含可疑指令的内容块")
     if coverage["skipped_images"]:
         flags.append(f"{coverage['skipped_images']} 张图片超过识别预算")
     if coverage["truncated"]:

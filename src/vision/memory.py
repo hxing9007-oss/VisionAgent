@@ -78,6 +78,18 @@ class Memory:
                 "SELECT body FROM turns WHERE chat=? ORDER BY created",(cid,))]
             return dict(row) | {"turns":turns}
 
+    def scope(self,cid,connection=None):
+        """Read only the current grant. Do not deserialize the complete chat to check a path."""
+        draft = self.drafts.get(cid)
+        if draft is not None:
+            return draft["scope"]
+        if connection is not None:
+            # A large SQLite writer may have an exclusive lock. Reuse its transaction.
+            row = connection.execute("SELECT scope FROM chats WHERE id=?",(cid,)).fetchone()
+            return row[0] if row else None
+        with self.store.db() as db:
+            return self.scope(cid,db)
+
     def edit(self,cid,*,title=None,scope=None):
         with self.lock:
             if cid in self.drafts:
@@ -89,13 +101,16 @@ class Memory:
                 db.execute("UPDATE chats SET title=?,updated=? WHERE id=?",(title,time(),cid))
             if scope is not None:
                 db.execute("UPDATE chats SET scope=?,updated=? WHERE id=?",(scope,time(),cid))
+                db.execute("DELETE FROM conversation_summaries WHERE chat=?",(cid,))
         return self.get(cid)
 
-    def begin(self,cid,prompt,files):
+    def begin(self,cid,prompt,files,*,request_id="",request_hash=""):
         chat = self.get(cid)
         if len(chat["turns"])>=250:
             raise Denied("会话已达到 250 条，请开启新会话")
-        turn = {"id":uuid4().hex,"chat":cid,"prompt":prompt,"files":files,"status":"thinking"}
+        turn = {"id":uuid4().hex,"chat":cid,"prompt":prompt,"files":files,"status":"thinking","started":time()}
+        if request_id:
+            turn.update(request_id=request_id,request_hash=request_hash)
         with self.lock,self.store.db() as db:
             is_draft = cid in self.drafts
             if is_draft:
@@ -103,7 +118,7 @@ class Memory:
             if not chat["turns"] and chat["title"]=="新会话":
                 db.execute("UPDATE chats SET title=? WHERE id=?",(" ".join(prompt.split())[:36],cid))
             db.execute("UPDATE chats SET updated=? WHERE id=?",(time(),cid))
-            db.execute("INSERT INTO turns VALUES (?,?,?,?)",(turn["id"],cid,time(),json.dumps(turn,ensure_ascii=False)))
+            db.execute("INSERT INTO turns VALUES (?,?,?,?)",(turn["id"],cid,turn["started"],json.dumps(turn,ensure_ascii=False)))
         if is_draft:
             with self.lock:
                 self.drafts.pop(cid,None)
@@ -155,6 +170,10 @@ class Memory:
                         if isinstance(step.get("result"),dict):
                             step["result"].pop("summary",None)
                             step["result"].pop("applications",None)
+                            step["result"].pop("citations",None)
+                            step["result"].pop("retrieval",None)
+                        if step["tool"] in {"call_mcp","search_knowledge"}:
+                            step["args"] = {}
                         if step["tool"]=="write_word":
                             step["args"].pop("body",None)
                             step["args"].pop("title",None)
@@ -163,6 +182,7 @@ class Memory:
                     task.pop("skill_candidate",None)
                     db.execute("UPDATE tasks SET body=? WHERE id=?",
                                (json.dumps(task,ensure_ascii=False),task_id))
+            db.execute("DELETE FROM conversation_summaries WHERE chat=?",(cid,))
             db.execute("DELETE FROM turns WHERE chat=?",(cid,))
             db.execute("DELETE FROM chats WHERE id=?",(cid,))
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_drafts'").fetchone():

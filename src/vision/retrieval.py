@@ -78,7 +78,13 @@ class CapabilityIndex:
             if action in self.agent.disabled_skills or not tools:
                 continue
             description = "；".join(self.agent.tools[name].explanation for name in tools)
-            entry = Entry(action, skill["name"], description, (action,), tools, tuple(skill['keywords']))
+            aliases = tuple(skill["keywords"])
+            if action=="mcp":
+                enabled = tuple(alias for _,_,alias in self.agent.connectors.available())
+                if not enabled:
+                    continue
+                aliases += enabled[:16]
+            entry = Entry(action, skill["name"], description, (action,), tools, aliases)
             entries.append(entry)
             by_action[action] = entry
         for skill in self.agent.personal.index_metadata():
@@ -126,7 +132,7 @@ class CapabilityIndex:
         similarities = {}
         if monotonic() >= self.retry_after:
             try:
-                digest = self.agent.models.embedding_digest()
+                digest = self.agent.models.embedding_digest(checkpoint)
                 if digest != self.digest:
                     self.vectors.clear()
                     self.digest = digest

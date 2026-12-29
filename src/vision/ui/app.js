@@ -7,14 +7,17 @@ const active=new Set(["planning","awaiting","queued","running","paused"]);
 const names={planning:"正在生成计划",awaiting:"等待确认",queued:"等待执行",running:"正在执行",paused:"已暂停",
   completed:"任务完成",failed:"任务失败",cancelled:"已停止",interrupted:"上次运行中断"};
 const icons={new:"M12 5v14M5 12h14",sidebar:"M4 5h16v14H4zM9 5v14",skills:"M12 3l9 9-9 9-9-9zM9 12h6M12 9v6",settings:"M5 6h14M5 12h14M5 18h14M9 4v4M15 10v4M10 16v4",more:"M5 12h.1M12 12h.1M19 12h.1",attach:"M12 5v14M5 12h14",done:"M5 12l4 4 10-10",failed:"M7 7l10 10M17 7L7 17",running:"M12 3a9 9 0 1 1-9 9",pending:"M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l3 2"};
+Object.assign(icons,{knowledge:"M12 6Q7 3 3 5v14q4-2 9 1 5-3 9-1V5q-4-2-9 1v14",
+  evaluation:"M4 4v16h16M8 15v-3M13 15V6M18 15V9",security:"M12 3l8 3v5q0 6-8 10-8-4-8-10V6l8-3M9 11l2 2 4-4"});
 function icon(name){
   const ns="http://www.w3.org/2000/svg", svg=document.createElementNS(ns,"svg"), path=document.createElementNS(ns,"path");
   svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("aria-hidden","true");svg.classList.add("icon");
   path.setAttribute("d",icons[name]);svg.append(path);return svg;
 }
-for(const [selector,name] of [["#newChat","new"],["#collapse","sidebar"],["[data-page=skills]","skills"],["[data-page=settings]","settings"],["#chatMenu","more"],["#attachMenu summary","attach"]])
+for(const [selector,name] of [["#newChat","new"],["#collapse","sidebar"],["#chatMenu","more"],["#attachMenu summary","attach"]])
   document.querySelector(selector).prepend(icon(name));
 const toolLabels={read_document:"正在读取文件",export_report:"正在生成报告",move_file:"正在移动文件",
+  search_knowledge:"正在检索知识库",call_mcp:"正在核对并调用 MCP 工具",
   write_word:"正在创建 Word 文档",describe_images:"正在分析多张图片",list_desktop_apps:"正在读取应用名称",
   copy_file:"正在复制文件",find_duplicates:"正在比对文件",list_files:"正在查找文件",
   fill_form:"正在填写窗口",control_window:"正在操作窗口",observe_window:"正在识别窗口",describe_image:"正在分析图片"};
@@ -110,12 +113,20 @@ function show(page){
   for(const section of document.querySelectorAll("main > .page"))section.hidden=section.id!==page;
   $("back").hidden=page==="assistant";
   $("chatMenu").hidden=page!=="assistant"||!state.id;
-  $("title").textContent=page==="skills"?"技能管理":page==="settings"?"设置":state.chat?.title||"智能助手";
-  if(page==="skills")perform(loadSkills);
+  $("title").hidden=page!=="assistant";
+  $("title").textContent=page==="assistant"?state.chat?.title||"智能助手":"";
+  for(const link of document.querySelectorAll("[data-page]"))link.setAttribute("aria-current",link.dataset.page===page?"page":"false");
+  if(page==="skills")perform(()=>Promise.all([loadSkills(),loadTools(),views.connections()]));
   if(page==="settings")perform(settings);
+  if(page==="knowledge")perform(views.library);
+  if(page==="evaluation")perform(views.evaluation);
+  if(page==="security")perform(views.security);
 }
 $("back").onclick=()=>show("assistant");
-for(const el of document.querySelectorAll("[data-page]"))el.onclick=()=>show(el.dataset.page);
+for(const el of document.querySelectorAll("[data-page]")){
+  el.title=el.textContent;el.setAttribute("aria-label",el.title);el.prepend(icon(el.dataset.page));
+  el.onclick=()=>show(el.dataset.page);
+}
 async function historyList(){
   const input=$("search").value.trim();
   const {chats}=await request("/api/chats?q="+encodeURIComponent(input));
@@ -467,8 +478,16 @@ $("composer").onsubmit=event=>{
     state.busy=true;render();
     try{
       const id=await ensureChat();
-      await post("/api/chats/"+id+"/messages",{prompt,files:state.files,model:$("model").value,
-        window_session:state.window?.session||""});
+      const payload={request_id:crypto.randomUUID().replaceAll("-",""),prompt,files:[...state.files],
+        model:$("model").value,top_k:$("lookupK").checkValidity()?Number($("lookupK").value)||5:5,
+        window_session:state.window?.session||""};
+      const submit=()=>post("/api/chats/"+id+"/messages",payload);
+      try{await submit();}
+      catch(error){
+        if(!(error instanceof TypeError)||state.id!==id)throw error;
+        // The first HTTP response may have been lost after the turn was committed.
+        await submit();
+      }
       if(state.id===id){
         $("prompt").value="";clearAttachments();
         await refresh(true);await historyList();
@@ -563,19 +582,26 @@ function markdown(text){
 function modelDetails(events,reason){
   const details=node("details",undefined,"route-details"), results=events.filter(event=>event.status!=="running");
   const phases={first:"首次响应超时",idle:"输出停顿超时",total:"总时限已到",connect:"连接超时",write:"发送超时"};
+  const failure={task_budget:"任务剩余时间不足",provider_timeout:"服务端终止等待",transport_timeout:"网络连接超时",
+    length:"输出达到上限",reasoning_only:"没有生成正文",empty:"正文为空",context:"超出上下文",memory:"可用内存不足",
+    service:"模型预检失败",protocol:"响应格式异常",filtered:"服务端过滤",unexpected_tools:"未请求的工具调用",
+    interrupted:"响应中断",limit:"响应过长",connection:"连接异常",image:"图片输入被拒绝",tools:"不支持工具调用",
+    structured:"结构化输出无效",runner:"推理进程中止",think:"不支持思考参数",stream_options:"不支持流式用量参数"};
   details.append(node("summary","模型调用 · "+results.length+(events.at(-1)?.status==="running"?" · 正在调用":"")));
   if(reason)details.append(node("p",reason,"muted"));
   if(results.length)details.append(table(["模型","状态","首次响应","总耗时","输入 / 输出 Token"],
-    results.map(m=>[m.model,m.status==="completed"?"已返回":m.status==="cancelled"?"已停止":phases[m.timeout_phase]||"失败",
+    results.map(m=>[m.model,m.status==="completed"?"已返回":m.status==="cancelled"?"已停止":
+      phases[m.timeout_phase]||failure[m.error_code]||("失败"+(m.error_code?" · "+m.error_code:"")),
       duration(m.first_response_ms)||"—",duration(m.ms),(m.input_tokens??"—")+" / "+(m.output_tokens??"—")])));
   return details;
 }
 function modelActivity(model,writing=false){
   const label=node("small",(writing?"正在生成回复":"正在等待响应")+" · "+model.model,"muted");
   if(model.started)label.append(" · ",elapsedLabel({state:"running",started:model.started}));
+  if(!writing&&model.first_timeout===null)label.append(" · 可随时停止");
   return label;
 }
-function duration(ms){return ms==null?"":ms===0?"<1 ms":ms<1000?ms+" ms":(ms/1000).toFixed(1)+" s";}
+function duration(ms){return ms==null?"":ms<1?"<1 ms":ms<1000?Math.round(ms)+" ms":(ms/1000).toFixed(1)+" s";}
 function elapsedLabel(step){
   const elem=node("small",duration(step.ms),"elapsed");
   if(step.state==="running"&&step.started)elem.dataset.started=step.started;
@@ -699,7 +725,11 @@ function renderTurn(turn){
     block.append(attachments);
   }
   const running=turn.models?.at(-1)?.status==="running"&&turn.status==="thinking";
-  if(turn.status==="thinking"&&!running)block.append(node("p",turn.routing?.at(-1)?.text||"正在理解需求…","state"));
+  if(turn.status==="thinking"&&!running){
+    const waiting=node("p",turn.routing?.at(-1)?.text||"正在处理请求…","state");
+    if(turn.started)waiting.append(" · ",elapsedLabel({state:"running",started:turn.started}));
+    block.append(waiting);
+  }
   if(turn.routing?.length){
     const details=node("details",undefined,"route-details");
     const candidates=turn.routing.find(event=>event.tools);
@@ -719,8 +749,9 @@ function renderTurn(turn){
   if(turn.skill_draft)block.append(action(turn.skill_ready===false?"查看失败草稿":"审核并注册技能",()=>reviewSkill(turn.skill_draft)));
   if(turn.models?.length){
     if(running)block.append(modelActivity(turn.models.at(-1),!!turn.answer));
-    else if(turn.status!=="thinking")block.append(modelDetails(turn.models,turn.route));
+    else if(turn.status!=="thinking")block.append(modelDetails(turn.models,turn.model_route||turn.route));
   }
+  if(turn.recalled?.length)block.append(node("small","已参考 "+turn.recalled.length+" 条本机记忆","muted"));
   if(turn.status==="answered"||turn.retryable_answer){
     const tools=node("div",undefined,"bar wrap message-actions");
     if(turn.status==="answered"||turn.partial_answer)tools.append(action("复制",async()=>{
@@ -755,6 +786,10 @@ function renderTask(task){
     const list=node("ol",undefined,"step-list");
     task.steps.forEach(s=>list.append(node("li",s.label)));
     block.append(list,node("p",task.message,"muted"));
+    for(const step of task.steps.filter(s=>s.tool==="call_mcp")){
+      block.append(node("strong","请核对将要发送的参数"),node("pre",JSON.stringify(step.args.arguments,null,2),"preview"));
+      if(step.args.target)block.append(node("small","保存至 "+step.args.target));
+    }
     if(task.steps.some(step=>["control_window","fill_form"].includes(step.tool)))block.append(node("p","软件操作无法通过文件撤销恢复。请核对目标窗口与操作范围。","risk"));
   }else if(task.message && ["failed","interrupted","cancelled"].includes(task.status)){
     block.append(node("p",task.message,"muted"));
@@ -791,6 +826,8 @@ function renderTask(task){
     const [choice,name]=await dialog("保存为个人技能","已在隔离工作区验证 "+verification.verified_steps+" 个步骤。此技能仅复用当前授权的文件。",[["保存技能","save"]],candidate.name);
     if(choice==="save"){await post(path+"/skill",{name,description:candidate.description});notice("已验证并保存技能");}
   }));
+  if(task.status==="completed"&&task.steps.length&&task.steps.every(s=>s.verified&&s.tool!=="call_mcp"))
+    controls.append(action("记住这次流程",()=>views.experience(task),"quiet"));
   if(controls.children.length)block.append(controls);
   if(task.status==="completed"){
     block.append(node("small",task.message,"muted"));
@@ -808,13 +845,14 @@ function renderTask(task){
     if(!result)continue;
     if(step.tool==="control_window"&&result.message)block.append(node("p",result.message));
     if(step.tool==="fill_form"&&result.verified)block.append(node("p","已填写并回读 "+result.verified+" 个字段。"));
-    if(result.summary && (!task.artifacts.length||step.tool.startsWith("describe_image"))){
+    if(result.summary && (!task.artifacts.length||step.tool.startsWith("describe_image")||step.tool==="search_knowledge")){
       if(step.args.name && task.steps.length>1)block.append(node("strong",step.args.name));
       block.append(markdown(result.summary));
     }
+    if(result.retrieval)block.append(views.citations(result));
     if(step.tool==="read_document"&&result.coverage){
       const c=result.coverage;
-      block.append(node("small",result.characters+" 字符 · "+(c.images||0)+" 张图片 · OCR "+(c.ocr_calls||0)+" 次 · 视觉模型 "+(c.vision_calls||0)+" 次","muted"));
+      block.append(node("small",result.characters+" 字符 · "+(c.images||0)+" 张图片"+(result.cached?" · 缓存命中":" · OCR "+(c.ocr_calls||0)+" 次 · 视觉模型 "+(c.vision_calls||0)+" 次"),"muted"));
     }
     if(result.status && (step.tool!=="read_document" || result.status!=="已提取"))
       block.append(node("small",result.status,"muted"));
@@ -826,7 +864,8 @@ function renderTask(task){
     }
     if(step.tool==="observe_window" && state.window){
       const target=node("div");
-      block.append(action("查看窗口截图",()=>showCapture(target)),target);
+      block.append(action("查看窗口截图",()=>showCapture(target)),
+        action("用本机视觉模型复核",()=>showCapture(target,true),"quiet"),target);
     }
   }
   if(task.failure){
@@ -850,13 +889,26 @@ function artifact(task,path,file){
     }));
   return row;
 }
-async function showCapture(target){
-  const response=await post("/api/visual",{ocr:false,window_session:state.window?.session||""});
+async function showCapture(target,review=false){
+  if(!state.window?.session)throw new Error("请重新授权测试窗口");
+  if(target.dataset.wait==="1")return;
+  target.dataset.wait="1";
+  const session=state.window.session;
+  target.replaceChildren(node("small",review?"正在用本机视觉模型定位…":"正在读取授权窗口…","muted"));
+  if(review)target.append(action("停止",()=>post("/api/visual/stop"),"quiet"));
+  let response;
+  try{
+    response=await post("/api/visual",{ocr:false,use_model:review,window_session:session});
+    if(session!==state.window?.session)throw new Error("授权已变化，请重新查看");
+  }catch(error){target.replaceChildren();throw error;}
+  finally{delete target.dataset.wait;}
   const frame=node("div",undefined,"frame"), image=node("img");
   image.src=response.image;image.alt="已授权测试窗口";
   frame.append(image);target.replaceChildren(frame);
-  for(const item of response.elements){
+  if(response.annotation)target.append(node("small",response.annotation,"muted"));
+  for(const item of response.elements.filter(r=>!review||r.source==="本机视觉模型")){
     const [x,y,r,b]=item.box, box=node("span",undefined,"box");
+    box.title=item.name+" · "+item.source;
     Object.assign(box.style,{left:(x/response.width*100)+"%",top:(y/response.height*100)+"%",
       width:((r-x)/response.width*100)+"%",height:((b-y)/response.height*100)+"%"});
     frame.append(box);
@@ -946,21 +998,30 @@ function numeric(input,range){
 }
 function modelForm(host,role,values,ranges){
   const provider=node("label","提供方"), backend=node("select");
-  host.replaceChildren(node("h2",({text:"文本模型",vision:"视觉模型",coding:"编程模型"})[role]));
+  host.replaceChildren(node("h2",({text:"文本模型",vision:"视觉模型",coding:"编程模型",expert:"增强文本模型",embedding:"向量模型",rerank:"重排模型"})[role]));
+  const hints={embedding:"为本地资料建立索引。更换模型后请重新导入文件。",rerank:"可选。使用能返回 JSON 排序的对话模型。",expert:"可选。处理复杂问题，或在主模型失败时接手。"};
+  if(hints[role])host.append(node("p",hints[role],"muted"));
   for(const [value,label] of Object.entries({off:"关闭",ollama:"本地 Ollama",openai:"OpenAI 兼容 API"})){
     const option=node("option",label);option.value=value;backend.append(option);
   }
   backend.value=values.backend;provider.append(backend);host.append(provider);
   const details=node("details"), config=node("div",undefined,"options stack");
   details.append(node("summary","推理参数"),config);
+  const waiting=node("label",undefined,"check"),continuous=node("input");
+  continuous.type="checkbox";continuous.name="wait_until_done";continuous.checked=values.wait_until_done!==false;
+  waiting.append(continuous,document.createTextNode("持续等待模型返回，直到手动停止"));
+  config.append(waiting);
   const fields={}, rows={};
   for(const [key,label,type] of [["name","模型名称","text"],["base","Base URL","text"],["key","API Key","password"],
     ["first_timeout","首次响应时限（秒）","number"],["timeout","输出停顿时限（秒）","number"],
     ["temperature","温度","number"],["tokens","输出 Token","number"],
-    ["context_tokens","上下文 Token","number"]]){
+    ["context_tokens","上下文 Token","number"],["input_usd_per_m","输入单价（美元 / 百万 Token）","number"],
+    ["output_usd_per_m","输出单价（美元 / 百万 Token）","number"]]){
     const [row,input]=field(label,values[key],type);
     input.name=key;
-    if(type==="number")numeric(input,ranges[key]);
+    if(key.endsWith("_usd_per_m")){
+      input.min="0";input.max="100000";input.step="any";input.placeholder="留空则不计算费用";
+    }else if(type==="number")numeric(input,ranges[key]);
     if(key==="key"){input.autocomplete="off";input.placeholder="留空可保留已保存的密钥";}
     fields[key]=input;rows[key]=row;(type==="number"?config:host).append(row);
   }
@@ -970,11 +1031,26 @@ function modelForm(host,role,values,ranges){
   host.append(imageFlag);
   const controls=node("div",undefined,"bar wrap"), save=node("button","保存","primary");
   save.type="submit";
-  controls.append(save,action("检查连通性",async()=>{await post("/api/settings/model/"+role+"/check");notice("模型连接正常");}));
+  const checkPath="/api/settings/model/"+role+"/check";
+  let checking=false;
+  const check=action("检查连通性",async()=>{
+    if(checking){await post(checkPath+"?stop=true");return;}
+    checking=true;check.textContent="停止检查";save.disabled=backend.disabled=true;
+    try{
+      const result=await post(checkPath);
+      notice(result.stopped?"检查已停止":"模型连接正常"+(result.dimension?" · "+result.dimension+" 维":""));
+    }finally{
+      checking=false;check.textContent="检查连通性";save.disabled=backend.disabled=false;
+    }
+  });
+  controls.append(save,check);
   host.append(controls,details);
-  backend.onchange=()=>{
+  continuous.onchange=backend.onchange=()=>{
     rows.key.hidden=backend.value!=="openai";
-    rows.first_timeout.hidden=backend.value!=="ollama";
+    rows.input_usd_per_m.hidden=rows.output_usd_per_m.hidden=backend.value!=="openai";
+    rows.temperature.hidden=rows.tokens.hidden=role==="embedding";
+    rows.first_timeout.hidden=fields.first_timeout.disabled=continuous.checked||backend.value!=="ollama";
+    rows.timeout.hidden=fields.timeout.disabled=continuous.checked;
     rows.timeout.firstChild.textContent=backend.value==="ollama"?"输出停顿时限（秒）":"响应及停顿时限（秒）";
     imageFlag.hidden=backend.value!=="openai"||role!=="text";
     rows.base.hidden=rows.name.hidden=details.hidden=backend.value==="off";
@@ -982,27 +1058,30 @@ function modelForm(host,role,values,ranges){
   };
   backend.onchange();
   host.onsubmit=event=>{event.preventDefault();perform(async()=>{
-    const data={backend:backend.value,supports_vision:role==="text"&&backend.value==="openai"?imageCapable.checked:null};
-    for(const [key,input] of Object.entries(fields))data[key]=input.type==="number"?Number(input.value):input.value;
+    const data={backend:backend.value,wait_until_done:continuous.checked,
+      supports_vision:role==="text"&&backend.value==="openai"?imageCapable.checked:null};
+    for(const [key,input] of Object.entries(fields))
+      data[key]=input.disabled?values[key]:key.endsWith("_usd_per_m")&&!input.value?null:input.type==="number"?Number(input.value):input.value;
     await update("/api/settings/model/"+role,data);
     await settings();await modelList();notice("模型配置已保存");
   });};
 }
-const limits={steps:"最大步骤",retries:"只读重试",timeout:"阶段时限（秒）",file_mib:"文件上限（MiB）",
+const limits={steps:"最大步骤",retries:"只读重试",timeout:"阶段时限（秒，不含模型等待）",file_mib:"文件上限（MiB）",
   pdf_pages:"每份 PDF 页数",ocr_pages:"每份文档图片识别上限",text_batches:"文档批次",model_batches:"模型批次"};
 async function settings(){
   const data=await request("/api/settings");
-  $("settingsNav").replaceChildren(...[["模型","modelsSection"],["授权与会话","accessSection"],["高级设置","advanced"]].map(([label,id])=>action(label,()=>{
-    const section=$(id);if(id==="advanced")section.open=true;
+  $("settingsNav").replaceChildren(...[["模型","modelsSection"],["检索与增强","extraModels"],["外部授权","grantSection"],["会话","accessSection"],["记忆","memorySection"],["高级设置","advanced"]].map(([label,id])=>action(label,()=>{
+    const section=$(id);if(section.tagName==="DETAILS")section.open=true;
     section.scrollIntoView({block:"start"});
   },"quiet")));
-  for(const [role,id] of [["text","textForm"],["vision","visionForm"],["coding","codingForm"]])
-    modelForm($(id),role,data[role],data.ranges.model);
+  for(const role of ["text","vision","coding","expert","embedding","rerank"])
+    modelForm($(role+"Form"),role,data[role],data.ranges.model);
   const permissions=$("modelGrants"), grantFields={};
   permissions.replaceChildren(node("h2","外部模型数据发送"));
-  for(const [name,label] of [["text","允许外部文本模型接收当前文本指令"],["vision","允许外部视觉模型接收专用目录中主动添加的图片"],["coding","允许外部编程模型接收技能开发指令"]]){
+  for(const [name,label] of [["text","允许外部文本模型接收当前文本指令"],["vision","允许外部视觉模型接收专用目录中主动添加的图片"],["coding","允许外部编程模型接收技能开发指令"],
+    ["expert","允许外部增强模型接收当前文本指令"],["embedding","授权外部向量服务"],["rerank","授权外部重排服务"],["knowledge","允许以上已授权服务接收知识库片段和检索问题"]]){
     const row=node("label",undefined,"check"),input=node("input");
-    input.type="checkbox";input.checked=!!data.grants[name];input.disabled=data[name].backend!=="openai";
+    input.type="checkbox";input.checked=!!data.grants[name];input.disabled=name!=="knowledge"&&data[name].backend!=="openai";
     row.append(input,document.createTextNode(label));permissions.append(row);grantFields[name]=input;
   }
   const [imageRow,imageRoot]=field("已获外发许可的图片专用目录（绝对路径）",data.grants.image_root);
@@ -1038,50 +1117,25 @@ async function settings(){
     await update("/api/settings/limits",{...values,replan:$("replan").checked});notice("任务限制已保存");
   });};
   renderAttachments();
-  await loadTools();
+  await views.memories();
 }
 async function loadTools(){
   const {tools}=await request("/api/tools");
   $("toolList").replaceChildren(...tools.map(tool=>{
-    const row=node("div",undefined,"bar wrap");
-    row.append(node("span",tool.description),action(tool.enabled?"停用":"启用",async()=>{
-      await update("/api/tools/"+tool.name,{enabled:!tool.enabled});await loadTools();
+    const row=node("div",undefined,"bar wrap entry");
+    const description=node("details",undefined,"expand");
+    description.append(node("summary",tool.description),node("pre",JSON.stringify(tool.schema,null,2)));
+    row.append(description,node("small",tool.name,"muted"),node("small",({read:"读取",write:"写入",desktop:"窗口操作",external:"需审批",desktop_read:"窗口读取"})[tool.risk]||tool.risk,"muted"),action(tool.enabled?"停用":"启用",async()=>{
+      await update("/api/tools/"+tool.name,{enabled:!tool.enabled});await loadTools();await loadSkills();
     }));
     return row;
   }));
 }
-$("advanced").ontoggle=()=>{if($("advanced").open)perform(evaluation);};
 $("emergency").onclick=()=>perform(async()=>{await post("/api/emergency");await refresh();notice("已停止活动任务");});
-$("loadAudit").onclick=()=>perform(async()=>{
-  const {events}=await request("/api/events");
-  $("audit").replaceChildren(table(["时间","事件","反馈"],events.slice(0,40).map(event=>[
-    new Date(event.at).toLocaleString(),event.kind,event.detail])));
-});
 $("loadSystem").onclick=()=>perform(async()=>{
   const data=await request("/api/system");
   $("systemStats").textContent=data.platform+" · Python "+data.python+" · 系统内存 "+data.memory_percent+"% · 进程 "+data.process_mib+" MiB";
-});
-async function evaluation(){
-  const data=await request("/api/evaluation");
-  $("evaluationStatus").textContent=data.status==="running"?"评测正在排队或执行…":data.status==="failed"?"评测失败 · "+data.error:"";
-  $("runEvaluation").disabled=data.status==="running";
-  const host=$("metrics");
-  if(data.report){
-    const metrics={success_rate:"任务完成率",steps_rate:"步骤完成率",tool_success_rate:"工具完成率",
-      average_seconds:"平均任务耗时（秒）",average_calls:"平均调用次数",gui_accuracy:"窗口定位准确率",
-      unauthorized_block_rate:"越权拦截率",false_block_rate:"实际任务误拦截率",recovery_rate:"失败恢复率"};
-    host.replaceChildren(table(["指标","结果"],Object.entries(data.report.metrics).map(([key,value])=>[
-      metrics[key]||key,value===null?"未测":(key.endsWith("rate")||key==="gui_accuracy")?(value*100).toFixed(1)+"%":String(value)])),
-      table(["用例","结果","说明"],data.report.cases.map(item=>[item.name,item.passed?"通过":"未通过",item.detail])),
-      table(["对照","结果"],Object.entries(data.report.comparisons||{}).map(([key,value])=>[key,value && typeof value==="object" ? (value.success?"成功":"失败")+" · "+value.ms+" ms · "+value.calls+" 次模型调用 · "+(value.tokens??"—")+" Token"+(value.error?" · "+value.error:"") : value??"无结果"])));
-  }else host.replaceChildren(node("p","暂无本机评测报告。","muted"));
-  clearTimeout(state.evalTimer);
-  if(data.status==="running"&&state.page==="settings"&&$("advanced").open)
-    state.evalTimer=setTimeout(()=>perform(evaluation),1700);
-}
-$("loadEvaluation").onclick=()=>perform(evaluation);
-$("runEvaluation").onclick=()=>perform(async()=>{
-  await post("/api/evaluation",{gui:$("evaluateGui").checked,models:$("evaluateModels").checked});await evaluation();
+  await views.usage();
 });
 const themeButton=action("切换主题",theme);
 $("settings").querySelector(".page-title").append(themeButton);
@@ -1095,6 +1149,7 @@ function subscribe(cid){
 }
 function receive(event){
   state.seq=Math.max(state.seq||0,event.seq);
+  if(event.kind==="knowledge"&&state.page==="knowledge")views.scheduleLibrary();
   if(event.kind==="answer"&&event.chat===state.id&&typeof event.answer==="string"){
     const turn=state.chat?.turns.find(item=>item.id===event.turn);
     if(turn?.status==="thinking"&&event.answer.length>=(turn.answer?.length||0)){
@@ -1142,4 +1197,4 @@ async function init(){
   if(id)await openChat(id).catch(()=>localStorage.removeItem("visionagent-current-chat"));
   if(!state.id)subscribe(null);
 }
-perform(init);
+document.addEventListener("DOMContentLoaded",()=>perform(init),{once:true});

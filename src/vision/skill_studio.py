@@ -2,18 +2,14 @@
 import ast
 import hashlib
 import json
-import os
 import re
-from pathlib import Path
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .model import ModelError
+from .isolation import run_reviewed
 
 from .workspace import Denied
 
@@ -117,18 +113,7 @@ def json_value(value):
 def execute(code,value):
     expression = audit(code)
     data = json.loads(json_value(value))
-    with TemporaryDirectory(prefix="visionagent-code-skill-") as cwd:
-        env = {k:os.environ[k] for k in ("SystemRoot","WINDIR") if k in os.environ}
-        env.update(TEMP=cwd,TMP=cwd)
-        try:
-            result = subprocess.run([sys.executable,"-I","-S","-c",CHILD],cwd=cwd,env=env,
-                input=json_value([expression,data,sorted(FUNCTIONS)]),text=True,encoding="utf-8",
-                errors="backslashreplace",capture_output=True,timeout=3,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        except subprocess.TimeoutExpired:
-            raise Denied("隔离运行超时") from None
-        if result.returncode:
-            raise Denied("隔离运行失败：\n"+(result.stderr.strip() or f"进程退出 {result.returncode}"))
-        return json.loads(result.stdout)
+    return json.loads(run_reviewed(CHILD,json_value([expression,data,sorted(FUNCTIONS)])))
 
 
 def test_package(body,checkpoint=lambda:None,report=lambda _:None):
@@ -296,7 +281,7 @@ class SkillStudio:
                 except Denied as error:
                     raise SkillFailure("code",str(error)) from error
                 progress("执行固定用例")
-                def report(item):
+                def report(item,attempt=attempt):
                     attempt["tests"].append(item)
                     progress(item["name"]+(" 通过" if item["passed"] else " 失败"))
                 body["sandbox_steps"] = test_package(body,checkpoint,report)

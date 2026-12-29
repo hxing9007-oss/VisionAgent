@@ -7,6 +7,7 @@ import sqlite3
 from time import time
 
 from .workspace import APP
+from .schema import migrate
 
 DEFAULT_DB = APP / "outputs" / "visionagent" / "tasks.sqlite3"
 
@@ -16,27 +17,14 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.db() as conn:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY, updated REAL NOT NULL, body TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS events (
-                    seq INTEGER PRIMARY KEY, task TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL, at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS events_by_task ON events(task,seq);
-                CREATE TABLE IF NOT EXISTS changes (
-                    seq INTEGER PRIMARY KEY, task TEXT NOT NULL, op TEXT NOT NULL, old TEXT, new TEXT NOT NULL,
-                    digest TEXT NOT NULL, state TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS preferences (
-                    name TEXT PRIMARY KEY, value TEXT NOT NULL
-                );
-            """)
+            migrate(conn)
 
     @contextmanager
     def db(self):
         connection = sqlite3.connect(self.path,timeout=8)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA secure_delete=ON")
         try:
             with connection:
                 yield connection
@@ -64,6 +52,14 @@ class Store:
             return [json.loads(r["body"]) for r in db.execute("""
                 SELECT body FROM tasks WHERE json_extract(body,'$.status')
                 IN ('planning','awaiting','queued','running','paused')""")]
+
+    def has_active(self,ids):
+        if not ids:
+            return False
+        marks = ",".join("?" for _ in ids)
+        with self.db() as db:
+            return db.execute(f"""SELECT 1 FROM tasks WHERE id IN ({marks}) AND json_extract(body,'$.status')
+                IN ('planning','awaiting','queued','running','paused') LIMIT 1""",ids).fetchone() is not None
 
     def linked_tasks(self,ids):
         if not ids:
@@ -121,3 +117,27 @@ class Store:
         with self.db() as db:
             db.execute("INSERT INTO preferences VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
                        (name,json.dumps(value,ensure_ascii=False)))
+
+    def record_model(self,event):
+        columns = ("role","model","backend","status","ms","input_tokens","output_tokens","cost_usd","error_code")
+        values = [event.get(k) for k in columns]
+        for i in (5,6):
+            if type(values[i]) is not int or not 0<=values[i]<10**12:
+                values[i] = None
+        with self.db() as db:
+            db.execute("""INSERT INTO model_usage(at,role,model,backend,status,ms,input_tokens,
+                       output_tokens,cost_usd,error) VALUES(?,?,?,?,?,?,?,?,?,?)""",[time(),*values])
+
+    def usage(self):
+        with self.db() as db:
+            return [dict(r) for r in db.execute("""SELECT role,model,backend,count(*) calls,
+                sum(status='completed') successes,round(avg(ms)) mean_ms,sum(input_tokens) input_tokens,
+                sum(output_tokens) output_tokens,sum(cost_usd) cost_usd,count(cost_usd) priced,
+                sum(input_tokens IS NOT NULL AND output_tokens IS NOT NULL) metered
+                FROM model_usage GROUP BY role,model,backend ORDER BY max(id) DESC""")]
+
+    def inference_attempts(self):
+        """Per-call receipts for an isolated experiment. Omit prompts, images and responses."""
+        with self.db() as db:
+            return [dict(row) for row in db.execute("""SELECT id,role,model,backend,status,ms,
+                input_tokens,output_tokens,cost_usd,error AS error_code FROM model_usage ORDER BY id""")]

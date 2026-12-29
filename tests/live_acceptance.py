@@ -129,8 +129,19 @@ class LiveAcceptance(unittest.TestCase):
         self.assertEqual(path.read_bytes(),original)
 
     def test_text(self):
-        _,answer = self.ask("请只回答这个算式的结果，六加七等于多少？")
+        turn,answer = self.ask("请只回答这个算式的结果，六加七等于多少？")
         self.assertRegex(answer,"13|十三")
+        model = turn["models"][-1]
+        self.assertEqual(model["status"],"completed")
+        self.assertLessEqual(0,model["first_response_ms"])
+        self.assertLessEqual(model["first_response_ms"],model["first_text_ms"])
+        self.assertLessEqual(model["first_text_ms"],model["ms"])
+        followup,_ = self.ask("生成文档",expected=["write_word"])
+        task = followup["task"]
+        self.assertFalse(followup.get("models") or task.get("models"))
+        self.assertTrue(task["steps"][0]["verified"])
+        report = Document(self.root/task["artifacts"][0])
+        self.assertEqual("\n".join(p.text for p in report.paragraphs),answer)
 
     def test_image_only(self):
         _,answer = self.ask("",["图一.png"],["describe_image"])
@@ -165,6 +176,38 @@ class LiveAcceptance(unittest.TestCase):
         text = "\n".join(p.text for p in Document(self.root/task["artifacts"][0]).paragraphs)
         self.assertIn("水质",text)
 
+    def test_report_queue_outlasts_task_and_profile_limits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.client.put("/api/settings/limits",json={"timeout":10}).raise_for_status()
+        self.client.put("/api/settings/model/text",json={"backend":"ollama","name":"qwen3:1.7b",
+            "timeout":3,"first_timeout":3}).raise_for_status()
+        source = self.root/"会议.txt"
+        original = "项目负责人陈老师将在每月五日组织例行水质检查，并提交检测数据。"
+        source.write_text(original,encoding="utf-8")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.agent.models.lock:
+                pending = pool.submit(self.ask,"总结附件并生成中文 Word 报告",[source.name],
+                                      ["read_document","export_report"])
+                start = monotonic()
+                while monotonic()-start<10:
+                    with self.agent.lock:
+                        waiting = any(job.model_started is not None for job in self.agent.jobs.values())
+                    if waiting or pending.done():
+                        break
+                    sleep(.04)
+                self.assertTrue(waiting)
+                sleep(10.25)
+                self.assertFalse(pending.done())
+            turn,_ = pending.result()
+        task = turn["task"]
+        self.assertGreater(task["elapsed"],10)
+        self.assertEqual([m["status"] for m in task["models"]],["running","completed"])
+        self.assertTrue(all(step["verified"] for step in task["steps"]))
+        text = "\n".join(p.text for p in Document(self.root/task["artifacts"][0]).paragraphs)
+        self.assertIn(original,text)
+        self.assertIn("原文摘录（供核对）",text)
+        self.assertEqual(source.read_text(encoding="utf-8"),original)
+
     def test_generated_skill(self):
         turn,_ = self.ask("创建技能：求和，输入是整数数组，返回所有元素之和，空数组返回0。")
         url = "/api/skill-drafts/"+turn["skill_draft"]
@@ -181,10 +224,128 @@ class LiveAcceptance(unittest.TestCase):
         turn,_ = self.ask("列出当前桌面已打开的应用",expected=["list_desktop_apps"])
         self.assertIsInstance(turn["task"]["steps"][0]["result"]["applications"],list)
 
+    def test_embedding_deduplicates_batch_without_reordering(self):
+        logs = []
+        result = self.agent.models.embed(["春季植树","车站末班车","春季植树"],lambda:None,logs.append)
+        self.assertEqual(len(result),3)
+        self.assertEqual(result[0],result[2])
+        self.assertIsNot(result[0],result[2])
+        self.assertNotEqual(result[0],result[1])
+        ended = [item for item in logs if item["status"]=="completed"]
+        self.assertEqual([(d["requested_inputs"],d["inputs"]) for d in ended],[(3,2)])
+        self.assertEqual(sum(r["calls"] for r in self.agent.store.usage()),1)
+
+    def test_knowledge_report_and_vector_cache(self):
+        from src.vision.workspace import Workspace
+        from src.vision.knowledge import Knowledge
+        space = Workspace(self.root)
+        for name,amount in (("第甲组.md",42),("第乙组.txt",25)):
+            (self.root/name).write_text(f"风筝项目预算为 {amount} 万元。",encoding="utf8")
+            entry = self.agent.knowledge.ingest(space,name)
+            self.assertEqual(entry["new_vectors"],1)
+        self.assertEqual(self.agent.knowledge.ingest(space,"第甲组.md")["status"],"unchanged")
+        self.agent.knowledge = Knowledge(self.agent)
+        replay = self.agent.knowledge.search("风筝预算",mode="embedding")
+        self.assertEqual(len(replay["hits"]),2)
+        count = self.agent.store.usage()[0]["calls"]
+        self.agent.knowledge.search("风筝预算",mode="embedding")
+        self.assertEqual(self.agent.store.usage()[0]["calls"],count)
+        turn,_ = self.ask("请对比知识库中甲组和乙组的风筝项目预算，并生成 Word 报告",
+                          expected=["search_knowledge","export_report"])
+        task = turn["task"]
+        result = task["steps"][0]["result"]
+        self.assertEqual(set(result["retrieval"]["channels"]),{"embedding","keyword","bm25"})
+        self.assertEqual({r["name"] for r in result["citations"]},{"第甲组.md","第乙组.txt"})
+        content = "\n".join(p.text for p in Document(self.root/task["artifacts"][0]).paragraphs)
+        for token in ("42","25","第甲组.md","第乙组.txt","片段 1"):
+            self.assertIn(token,content)
+        self.assertNotIn("无法生成",content)
+
+    def test_local_fallback_and_grant(self):
+        self.client.put("/api/settings/model/text",json={"backend":"ollama","name":"missing-for-acceptance:0"}).raise_for_status()
+        self.client.put("/api/settings/model/expert",json={"backend":"ollama","name":"qwen2.5:3b"}).raise_for_status()
+        turn,answer = self.ask("请问 12 加 5 等于多少？只给出数字。")
+        self.assertEqual(turn["model"],"qwen2.5:3b")
+        self.assertIn("17",answer)
+        self.assertTrue(any(r["state"]=="failed" for r in turn["routing"]))
+        self.assertTrue(all(m.get("backend","ollama")=="ollama" for m in turn["models"]))
+
+    def test_partial_vector_update_and_snapshot_recovery(self):
+        from pptx import Presentation
+        from pptx.util import Inches
+        from src.vision.knowledge import Knowledge
+        from src.vision.workspace import Workspace
+        scope=Workspace(self.root)
+        index=self.agent.knowledge
+        name="分组安排.pptx"
+        def write(last):
+            presentation=Presentation()
+            for text in ("周一海星社团开会。","周二讲解植物的种类。",last):
+                slide=presentation.slides.add_slide(presentation.slide_layouts[6])
+                slide.shapes.add_textbox(Inches(1),Inches(1),Inches(7),Inches(2)).text=text
+            presentation.save(self.root/name)
+        write("周三举行旧年会。")
+        first=index.ingest(scope,name)
+        self.assertEqual(first["new_vectors"],3)
+        write("周五举行麦田展览。")
+        changed=index.ingest(scope,name)
+        self.assertEqual(changed["id"],first["id"])
+        self.assertEqual(changed["new_vectors"],1)
+        self.assertEqual(index.search("麦田展览",mode="embedding")["hits"][0]["location"],"第 3 页")
+        with self.agent.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM kb_vectors").fetchone()[0],3)
+            db.execute("UPDATE kb_snapshot SET digest='invalid-checksum'")
+        reloaded=Knowledge(self.agent)
+        self.assertEqual(reloaded.search("麦田展览",mode="embedding")["hits"][0]["location"],"第 3 页")
+        with self.agent.store.db() as db:
+            self.assertNotEqual(db.execute("SELECT digest FROM kb_snapshot").fetchone()[0],"invalid-checksum")
+        reloaded.remove(first["id"])
+        self.assertFalse(index.search("麦田展览")["hits"])
+        with self.agent.store.db() as db:
+            for table in ("kb_chunks","kb_vectors","kb_snapshot"):
+                self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
+
+    def test_real_rerank_and_capabilities(self):
+        from src.vision.model import ModelError
+        from src.vision.workspace import Workspace
+        route="/api/settings/model/"
+        self.client.put(route+"embedding",json={"backend":"ollama","name":"qwen3:1.7b"}).raise_for_status()
+        with self.assertRaisesRegex(ModelError,"向量能力"):
+            self.agent.models.embedding_digest()
+        self.client.put(route+"embedding",json={"backend":"off"}).raise_for_status()
+        self.client.put(route+"rerank",json={"backend":"ollama","name":"qwen2.5:3b",
+                        "temperature":0,"tokens":128}).raise_for_status()
+        space=Workspace(self.root)
+        for label,record in (("交通","春季公共汽车发车时间为早上八点。"),("社团","春季社团成员参加活动。")):
+            name=label+".txt"
+            (self.root/name).write_text(record,encoding="utf8")
+            self.agent.knowledge.ingest(space,name)
+        found=self.client.post("/api/knowledge/search",json={"query":"春季公共汽车发车时间","k":2}).raise_for_status().json()
+        self.assertTrue(any(m["status"]=="completed" and m["role"]=="rerank" for m in found["models"]),found["notes"])
+        self.assertEqual(found["rerank"],"qwen2.5:3b",found["notes"])
+        self.assertEqual(found["hits"][0]["name"],"交通.txt")
+        self.assertEqual({h["name"] for h in found["hits"]},{"交通.txt","社团.txt"})
+
+    def test_long_term_local_recall(self):
+        entry = self.client.post("/api/memory",json={"text":"我最喜欢的颜色是蓝色。","kind":"preference","confirmed":True}).raise_for_status().json()
+        turn,text = self.ask("请根据我的偏好告诉我，我最喜欢什么颜色？")
+        self.assertEqual(turn["recalled"],[entry["id"]])
+        self.assertIn("蓝",text)
+        self.assertTrue(self.client.get("/api/memory").json()["items"][0]["indexed"])
+        self.client.delete("/api/memory/"+entry["id"]).raise_for_status()
+        self.assertEqual(self.agent.recall.recall("我喜欢什么颜色",lambda:None,None),[])
+
     def test_window(self):
+        self.assertEqual(self.client.post("/api/visual",json={"ocr":False}).status_code,403)
         session = self.client.post("/api/window/open").raise_for_status().json()["session"]
+        payload={"window_session":session,"ocr":False}
+        shot=self.client.post("/api/visual",json=payload).raise_for_status().json()
+        self.assertTrue(shot["image"].startswith("data:image/png;base64,"))
+        self.assertTrue(shot["elements"])
         self.ask("识别当前窗口",expected=["observe_window"],window=session)
         self.ask("选择窗口帮助菜单",expected=["control_window"],window=session)
+        self.client.post("/api/window/close").raise_for_status()
+        self.assertEqual(self.client.post("/api/visual",json=payload).status_code,403)
 
 
 if __name__=="__main__":

@@ -17,7 +17,8 @@ class Plan:
         self.ctx = ctx
         self.spec = spec
         self.steps = []
-        self.files = (ctx.workspace.select(spec["sources"]) if spec["sources"] else ctx.workspace.list()) if ctx.workspace and set(spec["actions"]) not in ({"create_word"},{"desktop_apps"}) else []
+        uses_files = set(spec.get("actions") or LEGACY[spec["scenario"]]) & {"documents","organize","duplicates","images","inventory","fill"}
+        self.files = (ctx.workspace.select(spec["sources"]) if spec["sources"] else ctx.workspace.list()) if ctx.workspace and uses_files else []
         self.used = set()
 
     def add(self,skill,name,args,label,*,depends=None):
@@ -88,6 +89,18 @@ def desktop_apps(plan):
     plan.add("desktop_apps","list_desktop_apps",{},"查看当前桌面上已打开的应用名称")
 
 
+def knowledge(plan):
+    plan.add("knowledge","search_knowledge",{"query":plan.spec.get("query") or plan.spec["goal"],
+             "k":plan.spec.get("top_k",5)},"检索知识库并核对引用来源")
+
+
+def mcp(plan):
+    if not plan.spec.get("connector"):
+        raise Denied("没有绑定已审核的 MCP 工具及参数")
+    args = plan.spec["connector"]
+    plan.add("mcp","call_mcp",args,"外部调用需确认 · "+args["label"],depends=len(plan.steps) or None)
+
+
 def reports(plan):
     sources = []
     for row in plan.steps:
@@ -95,6 +108,10 @@ def reports(plan):
             sources.append(row["args"]["name"])
         elif row["tool"]=="describe_images":
             sources.extend(item["name"] for item in row["args"]["images"])
+        elif row["tool"]=="search_knowledge":
+            sources.append("知识库检索")
+        elif row["tool"]=="call_mcp":
+            sources.append(row["args"]["label"])
     if not sources:
         raise ValueError("报告需要先读取文档或分析图片")
     directory = "VisionAgent-results/"+plan.ctx.task
@@ -149,7 +166,8 @@ def control(plan):
     plan.add("control","control_window",{"layout":window_layout(plan),"action":action},label)
 
 
-BUILDERS = {"create_word":create_word,"desktop_apps":desktop_apps,"inventory":inventory,"duplicates":duplicates,"documents":read,"images":images,"reports":reports,
+BUILDERS = {"create_word":create_word,"desktop_apps":desktop_apps,"inventory":inventory,"duplicates":duplicates,"documents":read,"images":images,
+            "knowledge":knowledge,"mcp":mcp,"reports":reports,
             "observe":observe,"fill":fill,"control":control,"organize":organize}
 ORDER = {name:index for index,name in enumerate(BUILDERS)}
 
@@ -158,7 +176,7 @@ def build(ctx,spec,maximum):
     actions = spec.get("actions") or LEGACY[spec["scenario"]]
     if "desktop_apps" in actions and set(actions)!={"desktop_apps"}:
         raise Denied("请单独确认读取桌面应用名称")
-    if ctx.workspace is None and any(action not in {"observe","control","desktop_apps"} for action in actions):
+    if ctx.workspace is None and any(action not in {"observe","control","desktop_apps","knowledge","mcp"} for action in actions):
         raise Denied("请先选择授权文件夹")
     if "fill" in actions and "organize" in actions:
         raise Denied("请在独立任务中录入表格和整理源文件")
