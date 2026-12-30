@@ -30,8 +30,8 @@ class Stability(unittest.TestCase):
         self.addCleanup(self.agent.worker.shutdown,wait=True)
         self.addCleanup(self.agent.close)
 
-    def client(self):
-        return TestClient(make_app(self.agent,key="local-test"),base_url="http://localhost",
+    def client(self,agent=None):
+        return TestClient(make_app(agent or self.agent,key="local-test"),base_url="http://localhost",
                           headers={"Authorization":"Bearer local-test"})
 
     def test_request_id_survives_redelivery_and_new_submission_is_distinct(self):
@@ -81,6 +81,9 @@ class Stability(unittest.TestCase):
             ("列出重复文件",[],["duplicates"]),
             ("不要重命名，复制文件",["资料.txt"],["organize"]),
             ("总结附件并生成Word报告",["文档.pdf"],["documents","reports"]),
+            ("给我介绍一下这份word文档",["介绍.docx"],["documents"]),
+            ("总结Word文档",["介绍.docx"],["documents"]),
+            ("读取这份Word文档并生成一份Word报告",["介绍.docx"],["documents","reports"]),
         ]
         for prompt,files,expected in cases:
             with self.subTest(prompt=prompt):
@@ -617,6 +620,298 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
             embed.assert_not_called()
             model.assert_not_called()
 
+    def test_word_intent_distinguishes_prose_references_files_and_advice(self):
+        from src.vision.writing import draft_subject, word_request
+        for prompt in ("生成介绍ai的word文档","生成介绍ai的文档","生产介绍ai的word文档",
+                       "介绍transformer生成文档","请生成一份 Word 文档，介绍机器学习的基本原理",
+                       "生成ai知识放到word文档里","介绍一下人工智能，并把它保存到 Word 文档中",
+                       "写一份文档介绍自然语言处理","给我一份介绍图像识别的 Word 文档"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(select(prompt,[],"")[0],["create_word"])
+                self.assertEqual(word_request(prompt).kind,"draft")
+                self.assertNotRegex(draft_subject(prompt),r"(?i)word|文档|保存到|放到|把它")
+        for prompt,subject in (("请生成一个Word文档，里面写一篇介绍AI的文章","写一篇介绍人工智能（AI）的文章"),
+                               ("生成AI知识并将其放入一份word文档中","人工智能（AI）知识"),
+                               ("将AI知识导出到 Word","人工智能（AI）知识"),
+                               ("请介绍一下AI，请以word形式输出","介绍一下人工智能（AI）")):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(word_request(prompt).kind,"draft")
+                self.assertEqual(draft_subject(prompt),subject)
+        for prompt in ("放到word文档里","把上面的回答做成Word","将你上面生成的介绍ai的文本放到这个文档里",
+                       "请把刚才的内容写入 Word 文件","把它放进文档里","生成文档","上一条回答保存为docx",
+                       "创建一个Word文档","新建 DOCX","把那段话放到word里面","放到word文档里去","给我个 Word 版本"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(word_request(prompt).kind,"answer")
+        for prompt in ("如何创建Word文档？","不要生成 Word 文件，只解释步骤","Word 文档怎么生成？",
+                       "给我介绍 Word","不要放在Word里","请别写进Word文档"):
+            self.assertEqual(select(prompt,[],"")[0],[])
+        self.assertEqual(select("创建 Word 文档：正文：知识库管理",[],"")[0],["create_word"])
+        self.assertEqual(select("请阅读附件并生成Word文档",["稿件.txt"],"")[0],["documents","reports"])
+        self.assertEqual(select("请查知识库里的预算并生成 Word 文档",[],"")[0],["knowledge","reports"])
+        self.assertEqual(select("把上次上传的论文总结成一个 Word 文档",[],"")[0],["documents","reports"])
+        self.assertEqual(select("分析这张图片并放到Word里",["图.jpg"],"")[0],["images","reports"])
+
+    def word_turn(self,client,path,prompt):
+        client.post(path+"/messages",json={"prompt":prompt}).raise_for_status()
+        for _ in range(2):
+            self.agent.worker.submit(lambda:None).result(timeout=8)
+        return client.get(path).json()["turns"][-1]
+
+    def test_word_draft_is_bound_before_approval_and_never_scans_files(self):
+        from docx import Document
+        from src.vision.workspace import Workspace
+        private = self.root/"无关的笔记.txt"
+        private.write_text("不在本次任务范围内",encoding="utf8")
+        article = "人工智能简介\n\n人工智能可以帮助识别图像。\x00\n第二段正文。"
+        with self.client() as client, patch.object(self.agent.models,"request",return_value=article) as model, \
+                patch.object(Workspace,"list",side_effect=AssertionError("禁止遍历目录")), \
+                patch.object(self.agent.models,"embed",side_effect=AssertionError("无需嵌入")):
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            turn = self.word_turn(client,path,"生成ai知识放到word文档里。")
+            model.assert_called_once()
+            self.assertNotIn("word",model.call_args.args[2].lower())
+            self.assertNotIn(private.name,model.call_args.args[2])
+            task = turn["task"]
+            self.assertEqual(task["status"],"awaiting")
+            self.assertEqual([s["tool"] for s in task["steps"]],["write_word"])
+            self.assertEqual(task["steps"][0]["args"]["title"],"人工智能简介")
+            self.assertEqual(task["steps"][0]["args"]["body"],"人工智能可以帮助识别图像。\n第二段正文。")
+            self.assertFalse(list(self.root.rglob("*.docx")))
+            done = execute(self.agent,task)
+            self.assertEqual(done["status"],"completed")
+            doc = Document(self.root/done["artifacts"][0])
+            self.assertEqual([p.text for p in doc.paragraphs],["人工智能简介","人工智能可以帮助识别图像。","第二段正文。"])
+            self.assertEqual(private.read_text("utf8"),"不在本次任务范围内")
+            self.assertEqual(self.agent.reverse(done["id"]),1)
+            self.assertFalse(list(self.root.rglob("*.docx")))
+
+    def test_word_draft_rejects_tutorial_refusal_empty_and_truncated_output(self):
+        failures = [" \x00","打开Word文档，点击新建，再复制粘贴。",
+                    "抱歉，我无法创建文件。","# 只有标题","超"*12001,InferenceError("length","模型正文被截断")]
+        with self.client() as client,patch.object(self.agent.models,"request",side_effect=failures):
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            for i in range(len(failures)):
+                with self.subTest(index=i):
+                    turn = self.word_turn(client,path,"生成关于人工智能的Word文档")
+                    self.assertEqual(turn["status"],"error")
+                    self.assertEqual(turn["failure"]["stage"],"撰写 Word 正文")
+                    self.assertNotIn("task_id",turn)
+                    self.assertNotIn("工具计划",turn["answer"])
+            self.assertFalse(list(self.root.rglob("*.docx")))
+
+    def test_disabled_word_tool_stops_before_drafting(self):
+        with self.client() as client,patch.object(self.agent.models,"request") as model:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            self.agent.disabled.add("write_word")
+            turn = self.word_turn(client,path,"生成介绍AI的Word文档")
+            self.assertEqual(turn["status"],"error")
+            self.assertIn("停用",turn["answer"])
+            self.assertNotIn("task",turn)
+            model.assert_not_called()
+
+    def test_failed_word_plan_retries_original_request_under_same_grant(self):
+        from docx import Document
+        from src.vision.memory import Memory
+        memory = Memory(self.agent.store)
+        cid = memory.create()["id"]
+        path = "/api/chats/"+cid
+        memory.edit(cid,scope=str(self.root))
+        reply = memory.begin(cid,"介绍机器学习",[])
+        memory.save(reply | {"status":"answered","model":"local","answer":"写入这一轮的完整答案。","scope":str(self.root)})
+        bad = memory.begin(cid,"放到word文档里",[])
+        memory.save(bad | {"status":"error","scope":str(self.root),
+                           "failure":{"stage":"任务规划","type":"ModelError"},"answer":"未能生成可验证的工具计划"})
+        later = memory.begin(cid,"介绍另一个主题",[])
+        memory.save(later | {"status":"answered","model":"local","answer":"不属于当时的上下文。","scope":str(self.root)})
+        url = path+"/regenerate/"+bad["id"]
+        with self.client() as client, patch.object(self.agent.models,"request") as model:
+            self.assertTrue(client.get(path).json()["turns"][1]["retryable_answer"])
+            client.post(url,json={"prompt":"移动文件"}).raise_for_status()
+            for _ in range(2):
+                self.agent.worker.submit(lambda:None).result(timeout=8)
+            task = client.get(path).json()["turns"][-1]["task"]
+            self.assertEqual(task["status"],"awaiting")
+            self.assertEqual([s["tool"] for s in task["steps"]],["write_word"])
+            self.assertFalse(list(self.root.rglob("*.docx")))
+            done = execute(self.agent,task)
+            doc = Document(self.root/done["artifacts"][0])
+            self.assertEqual([p.text for p in doc.paragraphs],["写入这一轮的完整答案。"])
+            other = self.root/"另一个授权目录"
+            other.mkdir()
+            client.patch(path,json={"scope":str(other)}).raise_for_status()
+            self.assertNotIn("retryable_answer",client.get(path).json()["turns"][1])
+            self.assertEqual(client.post(url,json={}).status_code,403)
+            self.assertFalse(list(other.rglob("*")))
+            model.assert_not_called()
+
+    def test_cancelled_word_retry_recovers_content_but_not_approval_after_restart(self):
+        from docx import Document
+        text = "第一段：人工智能\n中英文 AI\t复测 😀"
+        with self.client() as client:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            pending = self.word_turn(client,path,"创建 Word 文档：标题：正文复测，正文："+text)["task"]
+            self.assertEqual(pending["status"],"awaiting")
+            client.post(path+"/stop").raise_for_status()
+            self.assertEqual(self.agent.get(pending["id"])["status"],"cancelled")
+        self.agent.close()
+        reopened = Agent(Store(self.agent.store.path))
+        self.addCleanup(reopened.worker.shutdown,wait=True)
+        self.addCleanup(reopened.close)
+        with self.client(reopened) as client:
+            turn = client.post(path+"/retry/"+pending["id"]).raise_for_status().json()
+            tid = turn["task_id"]
+            self.assertNotEqual(tid,pending["id"])
+            plan = wait_for(reopened,tid,{"awaiting","failed"})
+            self.assertEqual(plan["status"],"awaiting")
+            self.assertEqual(plan["steps"][0]["args"]["body"],text)
+            approval = "/api/tasks/"+tid+"/approve"
+            self.assertEqual(client.post(approval,json={"revision":pending["revision"]}).status_code,403)
+            self.assertFalse(list(self.root.rglob("*.docx")))
+            client.post(approval,json={"revision":plan["revision"]}).raise_for_status()
+            done = wait_for(reopened,tid,{"completed","failed"})
+            self.assertEqual(done["status"],"completed")
+            self.assertEqual(len(done["artifacts"]),1)
+            doc = Document(self.root/done["artifacts"][0])
+            self.assertEqual([p.text for p in doc.paragraphs],["正文复测",*text.splitlines()])
+
+    def test_legacy_reply_can_cross_only_own_blank_word_and_failed_export(self):
+        from docx import Document
+        from src.vision.memory import Memory
+        memory = Memory(self.agent.store)
+        text = "# 机器学习简介\n\n## 原理\n- **学习**：观察数据。\n- **预测**：判断新样本。\n"+"一段正文。"*500+"\n结束。"
+        with self.client() as client,patch.dict("os.environ",{"LOCALAPPDATA":str(self.root)}), \
+                patch.object(self.agent.models,"request",side_effect=AssertionError("不重写原回答")), \
+                patch.object(self.agent.models,"embed",side_effect=AssertionError("不查技能索引")):
+            cid = memory.create()["id"]
+            path = "/api/chats/"+cid
+            turn = memory.begin(cid,"生成介绍机器学习的文档",[])
+            memory.save(turn | {"status":"answered","model":"local","answer":text,"scope":""})
+            blank = self.word_turn(client,path,"创建空白 Word 文档")["task"]
+            done = execute(self.agent,blank)
+            root = Path(memory.get(cid)["scope"])
+            original = root/done["artifacts"][0]
+            before = original.read_bytes()
+            prompt = "将你上面生成的介绍机器学习的文本放到这个文档里"
+            failed = memory.begin(cid,prompt,[])
+            memory.save(failed | {"status":"error","scope":str(root),"failure":{"stage":"任务规划"},"answer":"规划失败"})
+            follow = self.word_turn(client,path,prompt)
+            self.assertFalse(follow.get("models"))
+            self.assertEqual(follow["task"]["status"],"awaiting")
+            self.assertEqual(follow["task"]["steps"][0]["args"]["body"],text)
+            result = execute(self.agent,follow["task"])
+            self.assertEqual(result["status"],"completed",result["message"])
+            self.assertEqual(original.read_bytes(),before)
+            self.assertNotEqual(done["artifacts"],result["artifacts"])
+            doc = Document(root/result["artifacts"][0])
+            self.assertEqual([p.style.name for p in doc.paragraphs[:3]],["Title","Heading 1","List Bullet"])
+            self.assertTrue(any(r.bold for r in doc.paragraphs[2].runs))
+            self.assertEqual(doc.paragraphs[-2].text,"一段正文。"*500)
+            self.assertEqual(doc.paragraphs[-1].text,"结束。")
+
+    def test_word_export_does_not_read_past_failed_replies_or_changed_workspaces(self):
+        from src.vision.memory import Memory
+        memory = Memory(self.agent.store)
+        with self.client() as client,patch.object(self.agent.models,"request") as model:
+            for case in ("workspace","empty","failed","partial","stopped","skill","prior_file"):
+                with self.subTest(case=case):
+                    # Empty chat drafts are private to the Memory instance that created them.
+                    cid = client.post("/api/chats").json()["id"] if case=="empty" else memory.create()["id"]
+                    path = "/api/chats/"+cid
+                    if case!="empty":
+                        memory.edit(cid,scope=str(self.root))
+                        base = memory.begin(cid,"介绍深度学习",[])
+                        memory.save(base | {"status":"answered","model":"local","scope":str(self.root),"answer":"历史回答"})
+                        if case=="workspace":
+                            folder = self.root/"另一个目录"
+                            folder.mkdir()
+                            memory.edit(cid,scope=str(folder))
+                        else:
+                            last = memory.begin(cid,"另一条回答",["输入.txt"] if case=="prior_file" else [])
+                            status = {"failed":"error","stopped":"stopped"}.get(case,"answered")
+                            memory.save(last | {"status":status,"model":"local","scope":str(self.root),"answer":"不能导出",
+                                "partial_answer":"片段" if case=="partial" else "",
+                                "skill_progress":["测试"] if case=="skill" else []})
+                    result = self.word_turn(client,path,"放到Word文档里")
+                    self.assertNotIn("task",result)
+                    self.assertIn("请指定",result["answer"])
+            model.assert_not_called()
+            self.assertFalse(list(self.root.rglob("*.docx")))
+
+    def test_explicit_plain_word_keeps_markup_and_fenced_code_is_inert(self):
+        from io import BytesIO
+        from docx import Document
+        body = "# 原样文字\n\n**并非加粗**\n- 保留符号"
+        raw,_ = documents.word_bytes("",body,False)
+        self.assertEqual("\n".join(p.text for p in Document(BytesIO(raw)).paragraphs),body)
+        code = chr(96)*3
+        data,_ = documents.word_bytes("",f"## 例子\n{code}\n{body}\n{code}",True)
+        doc = Document(BytesIO(data))
+        self.assertEqual("\n".join(p.text for p in doc.paragraphs[2:-1]),body)
+
+    def test_word_followup_rebinds_only_document_just_read(self):
+        from docx import Document
+        for name in ("指定","无关"):
+            (self.root/(name+".txt")).write_text(name+"资料",encoding="utf8")
+        with self.client() as client:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            client.post(path+"/messages",json={"prompt":"读取文档","files":["指定.txt"]}).raise_for_status()
+            self.agent.worker.submit(lambda:None).result(timeout=5)
+            initial = client.get(path).json()["turns"][-1]
+            self.assertEqual(wait_for(self.agent,initial["task_id"],{"completed","failed"})["status"],"completed")
+            next_turn = self.word_turn(client,path,"放到Word文档里")
+            self.assertEqual(next_turn["files"],["指定.txt"])
+            task = next_turn["task"]
+            self.assertEqual([s["tool"] for s in task["steps"]],["read_document","export_report"])
+            result = execute(self.agent,task)
+            text = "\n".join(p.text for p in Document(self.root/result["artifacts"][0]).paragraphs)
+            self.assertIn("指定资料",text)
+            self.assertNotIn("无关",text)
+
+    def test_read_word_attachment_does_not_request_export_or_leak_format(self):
+        from docx import Document
+        doc = Document()
+        doc.add_paragraph("正文有春季项目资料 6107。")
+        source = self.root/"资料.docx"
+        doc.save(source)
+        original = source.read_bytes()
+        with self.client() as client:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            for prompt,expected in (("给我介绍一下这个word文档，直接展示在对话里面",["read_document"]),
+                                    ("读取这个 Word 文档并生成 Excel 报告",["read_document","export_report"])):
+                client.post(path+"/messages",json={"prompt":prompt,"files":[source.name]}).raise_for_status()
+                self.agent.worker.submit(lambda:None).result(timeout=8)
+                turn = client.get(path).json()["turns"][-1]
+                task = wait_for(self.agent,turn["task_id"],{"completed","failed","awaiting"})
+                self.assertEqual([s["tool"] for s in task["steps"]],expected)
+                if len(expected)==1:
+                    self.assertEqual(task["status"],"completed")
+                    self.assertIn("6107",task["steps"][0]["result"]["summary"])
+                    self.assertFalse(task["artifacts"])
+                    self.assertEqual(list(self.root.rglob("*.docx")),[source])
+                else:
+                    self.assertEqual(task["status"],"awaiting")
+                    self.assertEqual(task["steps"][-1]["args"]["kind"],"xlsx")
+                    done = execute(self.agent,task)
+                    self.assertEqual(done["status"],"completed")
+                    self.assertTrue(done["steps"][-1]["verified"])
+                self.assertEqual(source.read_bytes(),original)
+
+    def test_missing_word_body_needs_clarification_instead_of_blank_file(self):
+        with self.client() as client:
+            path = "/api/chats/"+client.post("/api/chats").json()["id"]
+            client.patch(path,json={"scope":str(self.root)}).raise_for_status()
+            for prompt in ("创建一个Word文档","生成word文档","创建 Word 文档：正文：\x00"):
+                turn = self.word_turn(client,path,prompt)
+                self.assertNotIn("task",turn)
+                self.assertIn("创建空白 Word 文档",turn["answer"])
+                self.assertFalse(turn.get("models"))
+            self.assertFalse(list(self.root.rglob("*.docx")))
+
     def test_optional_model_budget_preserves_time_for_report(self):
         from src.vision.engine import Limits
         from src.vision.model import ModelError
@@ -708,6 +1003,44 @@ with TestClient(make_app(agent,key='isolated'),base_url='http://localhost',
         self.assertEqual(actions,["images","documents"])
         tools = next(row["tools"] for row in turn["routing"] if "tools" in row)
         self.assertIn(["describe_image"],[entry["tools"] for entry in tools])
+
+    def test_generated_expression_and_function_use_same_review_and_isolation(self):
+        from src.vision.skill_studio import audit, candidate_source, execute
+        from src.vision.workspace import Denied
+        expression = "max(data) if data else 0"
+        complete = "def run(data):\n    return "+expression
+        self.assertEqual(candidate_source(complete),complete)
+        self.assertEqual(audit(candidate_source(expression)),audit(complete))
+        self.assertEqual(execute(candidate_source(expression),[3,7,2]),7)
+        self.assertEqual(execute(candidate_source(expression),[]),0)
+        for code in ("max(data)\nreturn 1","def run(data):\n    return","def run(data: list):\n    return max(data)",
+                     "data.copy()","data * 3","total = 1\nreturn total","max(data); print(data)"):
+            with self.subTest(code=code),self.assertRaises(Denied):
+                audit(candidate_source(code))
+
+    def test_generated_examples_keep_native_json_types_and_fixed_expected_values(self):
+        from copy import deepcopy
+        from src.vision.skill_studio import Proposal, Repair, SkillFailure, generation_schema, test_package
+        goal = "统计列表长度，输入是一个 JSON 数组，直接返回元素个数，空数组返回 0。"
+        schema = generation_schema(Proposal,goal,"expression")
+        props = schema["$defs"]["Example"]["properties"]
+        self.assertEqual((props["input"]["type"],props["expected"]["type"]),("array","integer"))
+        self.assertEqual(list(generation_schema(Repair,goal,"expression")["properties"]),["code"])
+        unrelated = generation_schema(Proposal,"处理输入并给出结果","expression")
+        self.assertNotIn("type",unrelated["$defs"]["Example"]["properties"]["input"])
+        checks = [{"input":[],"expected":0},{"input":["中文",None,False],"expected":3}]
+        body = {"code":"def run(data):\n    return len(data)","goal":goal,"dependencies":[],"tests":checks}
+        self.assertEqual(test_package(body),2)
+        for name,bad in (("input","[]"),("expected","0"),("expected",False)):
+            with self.subTest(name=name,bad=bad):
+                invalid = deepcopy(body)
+                invalid["tests"][0][name] = bad
+                before = deepcopy(invalid)
+                with self.assertRaises(SkillFailure) as failure:
+                    test_package(invalid)
+                self.assertEqual(failure.exception.category,"rules")
+                self.assertIn(name,str(failure.exception))
+                self.assertEqual(invalid,before)
 
     def test_failed_skill_dependency_and_fixed_inputs(self):
         from src.vision.skill_studio import SkillFailure, test_package

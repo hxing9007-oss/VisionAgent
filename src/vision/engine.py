@@ -43,6 +43,7 @@ class Request(BaseModel):
     row: int = Field(default=2,ge=2,le=1000)
     word_title: str = Field(default="",max_length=120)
     word_body: str = Field(default="",max_length=WORD_BODY_LIMIT)
+    word_markdown: bool = False
     rename: bool = False
     copy_files: bool = False
     external: bool = False
@@ -208,7 +209,7 @@ def failure_record(task,stage,error,step=None):
 
 def public_task(task):
     def safe_step(step):
-        args = {k:v for k,v in step["args"].items() if k in {"name","target","row","kind","action","sources","title","body","label","query","k","tool","arguments"}}
+        args = {k:v for k,v in step["args"].items() if k in {"name","target","row","kind","action","sources","title","body","markdown","label","query","k","tool","arguments"}}
         if step["tool"] in {"call_mcp","search_knowledge","write_word"}:
             args = safe_payload(args)
         if "images" in step["args"]:

@@ -780,8 +780,10 @@ function renderTask(task){
     if(cwd)block.append(node("small",cwd,"muted"));
     if(task.steps.length===1&&task.steps[0].tool==="write_word"&&task.steps[0].args?.body){
       const draft=node("details");
-      draft.append(node("summary","预览 Word 正文"),node("pre",task.steps[0].args.body));
+      const args=task.steps[0].args;
+      draft.append(node("summary","预览 Word 正文"),args.markdown?markdown(args.body):node("pre",args.body));
       block.append(draft);
+      block.append(node("small","另存新文件，保留原件 · "+args.target,"muted"));
     }
     const list=node("ol",undefined,"step-list");
     task.steps.forEach(s=>list.append(node("li",s.label)));

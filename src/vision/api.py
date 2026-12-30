@@ -360,10 +360,11 @@ def make_app(agent=None,key=None):
 
     @app.post("/api/chats/{cid}/regenerate/{mid}",status_code=202)
     def regenerate(cid: str,mid: str,data: Message):
-        previous = next((turn for turn in memory.get(cid)["turns"] if turn["id"]==mid),None)
+        chat = memory.get(cid)
+        previous = next((turn for turn in chat["turns"] if turn["id"]==mid),None)
         if (not previous or previous["files"] or previous.get("skill_progress") or previous.get("task_id")
-                or previous["status"]!="answered" and not conversations.retryable_answer(previous)):
-            raise Denied("只能重新生成未附带文件的问答")
+                or previous["status"]!="answered" and not conversations.retryable_answer(previous,chat["scope"])):
+            raise Denied("只能重试符合条件的问答或尚未写入文件的 Word 请求")
         return conversations.send(cid,Message(prompt=previous["prompt"],model=data.model,allow_external=data.allow_external),
                                   regenerate_from=mid)
 

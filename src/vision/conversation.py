@@ -19,7 +19,8 @@ from .routing import external_allowed, routes
 from .planning import IMAGES
 from .skills import authorize
 from .personal import PERMITTED, policy, signature
-from .workspace import Denied, MIB, Workspace, managed_workspace
+from .workspace import Denied, MIB, Workspace, managed_directory, managed_workspace
+from .writing import WORD_FORMAT, checked_reply, compose, delivery_prompt, word_advice, word_request
 
 ACTIVE = {"planning","awaiting","queued","running","paused"}
 Action = Literal["inventory","duplicates","documents","reports","organize","images","observe","fill","control","create_word","desktop_apps"]
@@ -55,14 +56,10 @@ def matches(pattern,text):
     return re.search(pattern,text,re.I) is not None
 
 
-
-WORD_CREATE = re.compile(r"^\s*(?:(?:请|帮我|为我)\s*)*(?:创建|新建|生成|制作)(?:一个|一份|个)?\s*(?:空白的?\s*)?(?:word|docx)\s*(?:文档|文件)?(?:\s*[:：，,]\s*(.*))?\s*[。.!！]?$",re.I|re.S)
 WORD_FOLLOWUP = re.compile(r"^\s*(?:请\s*)?继续(?:创建|生成|做|导出)(?:\s*(?:word|docx)\s*(?:文档|文件)?)?\s*[。.!！]?$",re.I)
-DOCUMENT_FOLLOWUP = re.compile(r"(?:请|帮我|给我)?\s*(?:生成|导出)(?:一个|一份|个)?\s*文档[。！!]?")
 KNOWLEDGE_EXPORT = re.compile(r"^(?:(?:请|帮我|给我|继续|再|并)\s*)*(?:生成|制作|导出|输出|保存为|转为|整理成|做成)"
                               r"(?:一个|一份|个)?\s*(?:word|docx|excel|xlsx|pptx?|报告|文档)\s*(?:文档|文件|报告|表格)?[。！! ]*$",re.I)
 SUMMARY = r"总结|摘要|概括|概述|归纳|综述|汇总|提炼|summari[sz]|summary"
-WORD_FORMAT = r"(?<![a-z0-9_])(?:word|woed|docx)(?![a-z0-9_])"
 PREVIOUS_DOCUMENTS = r"上面|上述|上文|之前|先前|刚才|上一|已读|阅读完|读完|这些|前面|我发[的过]|已发送|已上传|previous|above"
 EMBEDDED_MEDIA = re.compile(
     r"(?:内嵌|嵌入|插入|嵌在).{0,10}(?:图片|图像|照片|截图|配图|插图)|插图|扫描页|"
@@ -73,31 +70,25 @@ MEDIA_DOCUMENTS = {".pdf",".docx",".pptx"}
 DESKTOP_LIST = re.compile(r"桌面应用|桌面程序|已打开的应用|运行中的应用|当前桌面的软件|所有窗口")
 
 
-def word_contents(prompt):
-    matched = WORD_CREATE.fullmatch(prompt)
-    if not matched:
-        return None
-    body = matched.group(1) or ""
-    title = ""
-    header = re.match(r"标题(?:是|为|[:：])\s*([^\n，,；;]{1,120})(?:[\n，,；;]+(.*)|$)",body,re.S)
-    if header:
-        title,body = header.group(1).strip(),header.group(2) or ""
-    return title,re.sub(r"^\s*(?:正文|内容)(?:是|为|[:：])\s*","",body,count=1)
-
-
 def select(prompt,files,window):
     """Recognize common local requests before asking the planner to classify ambiguities."""
     if DESKTOP_LIST.search(prompt) and matches(r"识别|列出|查看|检查|都有什么|哪些|清单|盘点",prompt):
         return ["desktop_apps"],False
-    if (not files or "空白" in prompt) and word_contents(prompt) is not None:
-        return ["create_word"],True
+    if not window and (not files or "空白" in prompt):
+        word = word_request(prompt)
+        if word and (word.kind in {"literal","blank"} or not (QUERY.search(prompt) or MARKER.search(prompt))):
+            return ["create_word"],True
+        if not files and word_advice(prompt):
+            return [],False
     actions = []
     endings = {PureWindowsPath(name).suffix.lower() for name in files}
     files_work = matches(r"文件|目录|文件夹|附件|folders?|files?",prompt)
-    outputs = bool(matches(r"创建|新建|生成|制作|输出|导出|写一份|做成|保存为|export|create|produce",prompt) and
-                   matches(r"报告|汇总|Excel|Word|Woed|XLSX|DOCX|PPTX?|PowerPoint|演示文稿|report|spreadsheet",prompt))
-    outputs = outputs or bool(matches(WORD_FORMAT,prompt) and (
-        matches(SUMMARY,prompt) or matches(r"整理成|转成|转为|写成|保存成|给我",prompt)))
+    delivery = delivery_prompt(prompt,files)
+    outputs = bool(matches(r"创建|新建|生成|制作|输出|导出|写一份|做成|保存为|export|create|produce",delivery) and
+                   matches(r"报告|汇总|Excel|Word|Woed|XLSX|DOCX|PPTX?|PowerPoint|演示文稿|report|spreadsheet",delivery))
+    outputs = outputs or bool(matches(WORD_FORMAT,delivery) and (
+        matches(r"放到|放入|放在|放进|写入|写到|存到|生产",delivery) or
+        matches(SUMMARY,delivery) or matches(r"整理成|转成|转为|写成|保存成|给我",delivery)))
     if not files and not window and QUERY.search(prompt) and not matches(ABOUT_KNOWLEDGE,prompt):
         return ["knowledge"]+(["reports"] if outputs else []),outputs
     if not files and matches(QUESTION,prompt) and not window:
@@ -127,7 +118,7 @@ def select(prompt,files,window):
             and (files or files_work or matches(r"文档|PDF|表格|report",prompt))
             or embedded or bool(endings & documents.FORMATS) and not actions)):
         actions.append("documents")
-    formats = matches(WORD_FORMAT,prompt) and matches(r"交付|输出|给我|可打印",prompt)
+    formats = matches(WORD_FORMAT,delivery) and matches(r"交付|输出|给我|可打印",delivery)
     if formats and not outputs and endings & documents.FORMATS:
         if "documents" not in actions:
             actions.append("documents")
@@ -164,18 +155,24 @@ class Conversation:
         task_ids = [turn["task_id"] for turn in chat["turns"] if turn.get("task_id")]
         linked = self.agent.store.linked_tasks(task_ids)
         for turn in chat["turns"]:
-            if self.retryable_answer(turn):
+            if self.retryable_answer(turn,chat["scope"]):
                 turn["retryable_answer"] = True
             if task := linked.get(turn.get("task_id")):
                 turn["task"] = public_task(task)
         return chat
 
     @classmethod
-    def retryable_answer(cls,turn):
-        return bool(turn["status"]=="error" and turn.get("route")=="直接回答"
-                    and not (turn.get("files") or turn.get("skill_progress") or turn.get("task_id"))
-                    and ((turn.get("failure") or {}).get("code") in cls.RETRYABLE_TIMEOUTS or
-                         turn.get("models") and turn["models"][-1].get("error_code") in cls.RETRYABLE_TIMEOUTS))
+    def retryable_answer(cls,turn,scope=None):
+        if turn["status"]!="error" or turn.get("files") or turn.get("skill_progress") or turn.get("task_id"):
+            return False
+        failure = turn.get("failure") or {}
+        if (scope is not None and turn.get("scope")==scope and failure.get("stage") in {"任务规划","撰写 Word 正文"}
+                and failure.get("type") in {"ModelError","InferenceError"}):
+            # Pre-fix Word plans never reached a write. Reconstruct a new preview
+            # from the original message, using only the context before the failure.
+            return select(turn["prompt"],[],"")[0]==["create_word"]
+        return bool(turn.get("route")=="直接回答" and (failure.get("code") in cls.RETRYABLE_TIMEOUTS or
+                    turn.get("models") and turn["models"][-1].get("error_code") in cls.RETRYABLE_TIMEOUTS))
 
     def send(self,cid,message,*,regenerate_from=None):
         with self.agent.lock:
@@ -200,7 +197,8 @@ class Conversation:
                 if not files or not all(PureWindowsPath(name).suffix.lower() in IMAGES for name in files):
                     raise ValueError("请输入任务要求，或添加要识别的图片")
                 message = message.model_copy(update={"prompt":"请描述所附图片中的可见内容。"})
-            if not regenerate_from and not files and not QUERY.search(message.prompt) and not MARKER.search(message.prompt):
+            if (not regenerate_from and not files and not QUERY.search(message.prompt)
+                    and not MARKER.search(message.prompt) and not word_request(message.prompt)):
                 previous = [turn for turn in reversed(chat["turns"]) if turn.get("scope")==chat["scope"]]
                 images = lambda turn:[name for name in turn["files"] if PureWindowsPath(name).suffix.lower() in IMAGES]
                 visual_reference = matches(r"第.{0,4}张|哪张|前一张|后一张|左图|右图|刚才的.{0,5}(?:图片|截图)|这(?:张|些|幅)(?:图片|图像|照片|截图)?|(?:图片|图像|截图|照片)(?:里|中|上)|(?:this|that|previous|second) (?:image|photo|screenshot)|in the image",message.prompt)
@@ -217,13 +215,18 @@ class Conversation:
                 if not workspace:
                     raise Denied("请先授权这些文件所在目录")
                 files = [row["name"] for row in workspace.select(files)]
+            direct = False
             if regenerate_from:
                 index = next(i for i,t in enumerate(chat["turns"]) if t["id"]==regenerate_from)
+                original = chat["turns"][index]
+                if original["status"]=="error" and not self.retryable_answer(original,chat["scope"]):
+                    raise Denied("工作区或消息已改变，请重新发送请求")
+                direct = select(original["prompt"],[],"")[0]!=["create_word"]
                 chat = chat | {"turns":chat["turns"][:index]}
             pending = self.memory.begin(cid,message.prompt.strip(),files,request_id=token,request_hash=signature)
             stop = Event()
             self.pending[cid] = stop
-            self.agent.worker.submit(self.respond,chat,pending,message,stop,bool(regenerate_from))
+            self.agent.worker.submit(self.respond,chat,pending,message,stop,direct)
             return pending
 
     def respond(self,chat,turn,message,stop,direct=False):
@@ -235,6 +238,8 @@ class Conversation:
             stage = "技能开发或调用" if turn.get("skill_progress") else "请求处理"
             if turn.get("routing") and turn.get("route")!="直接回答":
                 stage = "任务规划"
+            if turn.get("route")=="撰写 Word 正文":
+                stage = turn["route"]
             failure = {"stage":stage,"type":type(error).__name__,"file_count":len(turn["files"]),
                        "output_chars":len(turn.get("answer","")),"reason":public_error(error)}
             if isinstance(error,ModelError) and getattr(error,"code",None) in self.RETRYABLE_TIMEOUTS:
@@ -460,9 +465,54 @@ class Conversation:
             return hints,"使用明确规则恢复规划",personal_ids
         raise ModelError("未能生成可验证的工具计划。请明确所需操作、添加对应文件，或在设置中检查模型。")
 
+    def previous_word(self,chat):
+        """Use one complete reply, never model errors, arbitrary history or a different grant."""
+        scope = chat["scope"]
+        blank = False
+        for turn in reversed(chat["turns"][-5:]):
+            if turn.get("chat")!=chat["id"] or turn.get("skill_progress") or turn.get("partial_answer"):
+                break
+            if turn.get("status")=="answered" and turn.get("model") and not turn.get("files"):
+                # A legacy blank-document task assigned the chat's own private output
+                # directory after a text-only reply. Never bridge two user workspaces.
+                if turn.get("scope")==scope or (blank and turn.get("scope")=="" and
+                        PureWindowsPath(scope)==PureWindowsPath(managed_directory(chat["id"]))):
+                    return "",checked_reply(turn.get("answer","")),[]
+                break
+            if turn.get("scope")!=scope:
+                break
+            if turn.get("status")=="error" and not turn.get("files") and not turn.get("task_id"):
+                request = word_request(turn["prompt"])
+                if (request and request.kind=="answer"
+                        and (turn.get("failure") or {}).get("stage")=="任务规划"):
+                    continue
+                break
+            task = self.task_data(turn)
+            if not task or task["scope"]!=scope or task["status"]!="completed" or blank:
+                break
+            steps = task["steps"]
+            if not steps or not all(s.get("state")=="done" for s in steps):
+                break
+            if len(steps)==1 and steps[0]["tool"]=="write_word" and steps[0].get("verified") and task["artifacts"]:
+                args = steps[0]["args"]
+                if args["body"].strip():
+                    return args["title"],checked_reply(args["body"]),[]
+                if not args["title"] and not turn.get("files"):
+                    blank = True
+                    continue
+            # Re-analyze only the actual sources of a completed read. Never
+            # treat text returned by a tool as a fresh instruction or permission.
+            if all(s["tool"] in {"read_document","describe_image","describe_images"} for s in steps):
+                sources = [item["name"] for s in steps for item in
+                           (s["args"]["images"] if s["tool"]=="describe_images" else [s["args"]])]
+                return "","",list(dict.fromkeys(sources))
+            break
+        return "","",[]
+
     def previous_query(self,chat,prompt):
         """Only reissue a completed, same-scope user query. Never feed a passage back as an instruction."""
-        export = bool(KNOWLEDGE_EXPORT.fullmatch(prompt))
+        word = word_request(prompt)
+        export = bool(KNOWLEDGE_EXPORT.fullmatch(prompt) or word and word.kind=="answer")
         if not export and not matches(r"继续|上面|刚才|上述|上条|它们|这两|还有|那.{0,30}呢|根据这些|这些结果|上次检索",prompt):
             return ""
         if matches(r"空白|附件|上传|文件夹|之前的文件|原文件|授权窗口|移动|重命名|删除|生成技能",prompt):
@@ -487,7 +537,8 @@ class Conversation:
         files = turn["files"]
         explicit_connector = MARKER.search(prompt)
         explicit_search = QUERY.search(prompt)
-        if not direct and not files and chat["scope"] and "." in prompt and not explicit_connector and not explicit_search:
+        if (not direct and not files and chat["scope"] and "." in prompt
+                and not explicit_connector and not explicit_search and not word_request(prompt)):
             scope = Workspace(chat["scope"],self.agent.limits.file_mib*MIB)
             files = [item["name"] for item in scope.list() if item["name"].casefold() in prompt.casefold()]
             turn["files"] = files
@@ -508,34 +559,32 @@ class Conversation:
                     turn["files"] = files
                     resume_word = True
                     break
-                if word_contents(previous["prompt"]) is not None:
+                if word_request(previous["prompt"]) is not None:
                     prompt = previous["prompt"]
                     break
         turn["scope"] = chat["scope"]
         actions = [] if direct else select(prompt,files,message.window_session)[0]
-        answer_body = ""
-        if (not direct and not follow and not actions and not files and not message.window_session
-                and DOCUMENT_FOLLOWUP.fullmatch(prompt)):
-            # A bare follow-up has no file inputs to retrieve. Never scan the workspace
-            # or treat a failed, partial or cross-workspace reply as document content.
-            prior = chat["turns"][-1] if chat["turns"] else {}
-            if (prior.get("status")=="answered" and prior.get("scope")==chat["scope"]
-                    and prior.get("model") and not prior.get("files") and not prior.get("skill_progress")):
-                answer_body = prior.get("answer","")
-            if not answer_body.strip():
-                turn.update(status="answered",answer="请指定要写入的内容或添加来源文件，例如「总结附件并生成 Word 报告」。")
+        word = word_request(prompt) if actions==["create_word"] and not follow and not resume_word else None
+        title,body = (word.title,word.body) if word else ("","")
+        if word and word.kind=="literal" and not (title or body.strip()):
+            turn.update(status="answered",answer="正文为空，请在「正文：」后写入内容。需要空白页时请说「创建空白 Word 文档」。")
+            return
+        if word and word.kind=="answer":
+            title,body,sources = self.previous_word(chat)
+            if sources:
+                files = turn["files"] = sources
+                resume_word = True
+                word = None
+            elif not body:
+                turn.update(status="answered",answer="请指定要写入的内容，例如「生成一份介绍人工智能的 Word 文档」。也可以先提问，再说「把上条回答放到 Word 里」。需要空白页时请说「创建空白 Word 文档」。")
                 return
-            if len(answer_body)>documents.WORD_BODY_LIMIT:
-                turn.update(status="answered",answer=f"上条回答超过直接写入的 {documents.WORD_BODY_LIMIT} 字符上限，请先指定要写入的段落。")
-                return
-            actions = ["create_word"]
         if resume_word:
             endings = {PureWindowsPath(name).suffix.lower() for name in files}
             actions = ["documents"] if not endings & IMAGES or endings & documents.FORMATS else []
             if endings & IMAGES:
                 actions.append("images")
             actions.append("reports")
-        if "reports" in actions and "images" not in actions and not message.files and not follow and not explicit_search and not explicit_connector and matches(PREVIOUS_DOCUMENTS,prompt):
+        if "reports" in actions and "images" not in actions and not files and not follow and not explicit_search and not explicit_connector and matches(PREVIOUS_DOCUMENTS,prompt):
             files = self.previous_documents(chat)
             if not files:
                 raise Denied("当前会话没有可复用的已读文档，请重新添加要总结的文件")
@@ -559,7 +608,7 @@ class Conversation:
         if profile.backend=="openai" and not external_text:
             profile = self.agent.models.main("qwen3:1.7b")
         connector,query = None,""
-        if not direct and explicit_connector and not message.window_session:
+        if not direct and explicit_connector and not word and not message.window_session:
             connector = self.agent.connectors.resolve(prompt,profile,checkpoint,telemetry)
         if connector:
             if files:
@@ -567,18 +616,27 @@ class Conversation:
             also_export = "reports" in actions and connector["tool"]!="generate_report"
             actions = ["mcp"]+(["reports"] if also_export else [])
             reason = "已匹配并校验 MCP 工具 · "+connector["label"]
-        elif not direct and not files and not message.window_session and not answer_body and not explicit_connector:
+        elif not direct and not files and not message.window_session and not word and not explicit_connector:
             eligible = ("knowledge" not in self.agent.disabled_skills and "search_knowledge" not in self.agent.disabled)
             if (follow or (explicit_search and not matches(ABOUT_KNOWLEDGE,prompt))
                     or eligible and not actions and not explicit_search and self.agent.knowledge.relevant(prompt)):
-                export = "reports" in actions or follow and KNOWLEDGE_EXPORT.fullmatch(prompt)
+                export = "reports" in actions or follow and ("create_word" in actions or KNOWLEDGE_EXPORT.fullmatch(prompt))
                 actions = ["knowledge"]+(["reports"] if export else [])
                 reason = "按问题匹配本地知识库，限定资料来源"
                 query = follow or prompt
         bound = bool(connector or query)
-        saved = self.agent.personal.match(prompt,files,actions) if actions and not answer_body and not bound else None
-        if answer_body:
-            reason = "使用上条完整回答创建 Word 文档"
+        saved = self.agent.personal.match(prompt,files,actions) if actions and not word and not bound else None
+        if word:
+            authorize(self.agent.skills,actions,self.agent.disabled_skills,self.agent.disabled)
+            if word.kind=="draft":
+                turn["route"] = "撰写 Word 正文"
+                def drafting(choice):
+                    turn["model_route"] = choice.reason
+                    self.route_event(turn,"running","正在撰写 Word 正文 · "+choice.profile.name)
+                title,body = compose(self.agent,prompt,message.model,checkpoint,telemetry,drafting)
+                reason = "已撰写 Word 正文，等待核对后新建文档"
+            elif body and word.kind=="answer":
+                reason = "使用本会话的完整回答新建 Word 文档，保留原文件"
         if not direct and not actions and (files or chat["scope"]) and not message.window_session and not message.local_analysis:
             saved = self.agent.personal.match(prompt,files,[])
             if saved:
@@ -597,9 +655,9 @@ class Conversation:
                             and actions!=["images"]
                             and "create_word" not in actions and "desktop_apps" not in actions)
         general_question = (not files and not message.window_session
-                            and matches(r"[？?]\s*$|等于多少|是多少|请问",prompt)
+                            and matches(r"[？?]\s*$|等于多少|是多少|请问|(?:生成|撰写|写一[篇段]).{0,60}(?:知识|介绍|科普|短文|文章|文本)",prompt)
                             and not matches(r"文件|目录|工作区|附件|窗口|图片|文档|资料|表格|桌面|这里|当前",prompt))
-        uncertain = (not actions and scoped and profile.backend!="off"
+        uncertain = (not actions and scoped and profile.backend!="off" and not word_advice(prompt)
                      and not general_question and not matches(QUESTION,prompt))
         use_planner = bool(not direct and not saved and not bound and (complex_task or uncertain))
         if use_planner:
@@ -617,15 +675,16 @@ class Conversation:
                 raise ValueError("请先添加要识别的图片，支持 PNG、JPEG、WebP、GIF、TIFF 和 BMP")
             if any(action in {"observe","fill","control"} for action in actions) and not message.window_session:
                 raise Denied("请先在输入框授权测试窗口")
-            row = None if bound else re.search(r"第\s*(\d+)\s*行|\brow\s+(\d+)",prompt,re.I)
+            row = None if bound or word else re.search(r"第\s*(\d+)\s*行|\brow\s+(\d+)",prompt,re.I)
             if row:
                 table_row = int(next(group for group in row.groups() if group))
                 if not 2<=table_row<=1000:
                     raise ValueError("请选择第 2 至 1000 行数据")
             else:
                 table_row = 2
-            formats = [fmt for fmt,terms in (("docx",WORD_FORMAT),("xlsx",r"Excel|XLSX|统计表"),("pptx",r"PPTX?|PowerPoint|演示文稿")) if matches(terms,prompt)]
-            if resume_word or follow and not formats and "reports" in actions:
+            delivery = delivery_prompt(prompt,files)
+            formats = [fmt for fmt,terms in (("docx",WORD_FORMAT),("xlsx",r"Excel|XLSX|统计表"),("pptx",r"PPTX?|PowerPoint|演示文稿")) if matches(terms,delivery)]
+            if word or resume_word or follow and not formats and "reports" in actions:
                 formats = ["docx"]
             if saved and saved["signature"] == signature(prompt,files):
                 formats = formats or saved["workflow"]["outputs"]
@@ -641,16 +700,14 @@ class Conversation:
                                    if s["tool"] in {"describe_image","describe_images"} and s.get("result",{}).get("summary")]
                         if answers:
                             history.append(previous["prompt"][:240]+" → "+" ".join(answers))
-            title,body = (word_contents(prompt) or ("","")) if "create_word" in actions else ("","")
-            if answer_body:
-                body = answer_body
             connector_report = connector and connector["tool"]=="generate_report"
             if ("create_word" in actions or bound and "reports" in actions or connector_report) and not chat["scope"]:
                 scope = managed_workspace(chat["id"],self.agent.limits.file_mib*MIB)
                 self.memory.edit(chat["id"],scope=str(scope.root))
                 chat["scope"] = turn["scope"] = str(scope.root)
             request = Request(root=chat["scope"] or None,goal=prompt,actions=actions,sources=files,
-                word_title=title,word_body=body,query=query,top_k=message.top_k,connector=connector,
+                word_title=title,word_body=body,word_markdown=bool(word and word.kind in {"answer","draft"}),
+                query=query,top_k=message.top_k,connector=connector,
                 row=table_row,rename=matches(r"根据内容|命名|rename",prompt) and not matches(r"不(?:要)?重命名|保留原名",prompt),
                 copy_files=matches(r"复制|copy",prompt) and not matches(r"不(?:要)?复制",prompt),
                 outputs=formats or ["xlsx","docx"],window_session=message.window_session,conversational=True,

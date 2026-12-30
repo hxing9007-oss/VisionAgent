@@ -4,7 +4,8 @@ import re
 from typing import Literal
 
 FORMATS = {".txt",".md",".markdown",".pdf",".docx",".xlsx",".csv",".pptx"}
-WORD_BODY_LIMIT = 1800
+# A complete chat reply can be longer than the 1,800-character user prompt.
+WORD_BODY_LIMIT = 12000
 FIELDS = {"name":("姓名","name","full name"),"email":("邮箱","邮件","email","e-mail"),
           "department":("部门","department","team"),"notes":("备注","notes","note")}
 # XML 1.0 character ranges, plus Unicode noncharacters reserved for internal use.
@@ -16,6 +17,68 @@ ReportFormat = Literal["docx","xlsx","pptx"]
 def clean_xml_text(value: str) -> str:
     """Remove XML-incompatible code points while preserving valid text and whitespace."""
     return _INVALID_XML.sub("",value)
+
+
+def word_bytes(title,body,markdown=False):
+    """Render inert text only. Never resolve links, images, fields or commands from a reply."""
+    from docx import Document
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+
+    title,body = (clean_xml_text(v).replace("\r\n","\n").replace("\r","\n") for v in (title,body))
+    if markdown and not body.strip():
+        raise ValueError("Word 正文为空，请重新生成或指定正文")
+    doc = Document()
+    expected = []
+    for name,size in (("Normal",11),("Title",18),("Heading 1",15),("Heading 2",13),("Heading 3",12),("List Bullet",11)):
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(size)
+        style.font.color.rgb = RGBColor.from_string("202632")
+        font = style.element.get_or_add_rPr().rFonts
+        font.set(qn("w:eastAsia"),"微软雅黑")
+        font.attrib.pop(qn("w:eastAsiaTheme"),None)
+        style.paragraph_format.space_after = Pt(5)
+        style.paragraph_format.line_spacing = 1.15
+        if name=="Title" or name.startswith("Heading"):
+            style.font.bold = True
+            style.paragraph_format.space_before = Pt(10)
+            style.paragraph_format.space_after = Pt(8)
+            style.paragraph_format.keep_with_next = True
+    for border in doc.styles["Title"].element.xpath("./w:pPr/w:pBdr/w:bottom"):
+        border.set(qn("w:val"),"nil")
+    if title:
+        doc.add_paragraph(title,style="Title")
+        expected.append(("Title",title))
+    fenced = False
+    structured = markdown and re.search(r"^(?:#{1,6}|[-*])[ \t]+\S",body,re.M)
+    for line in body.split("\n") if body else ():
+        style = "Normal"
+        code = line.startswith(chr(96)*3)
+        if markdown and code:
+            fenced = not fenced
+        inline = markdown and not (code or fenced)
+        if inline:
+            if structured and line.strip() in {"","---"}:
+                continue
+            if match := re.fullmatch(r"(#{1,6})\s+(.+)",line):
+                level = len(match[1])
+                style = "Title" if level==1 and not title else f"Heading {min(3,max(1,level-1))}"
+                line = match[2]
+            elif match := re.fullmatch(r"\s*[-*]\s+(.+)",line):
+                style,line = "List Bullet",match[1]
+        parts = re.split(r"\*\*([^*\n]+)\*\*",line) if inline else [line]
+        expected.append((style,"".join(parts)))
+        p = doc.add_paragraph(style=style)
+        for index,part in enumerate(parts):
+            run = p.add_run(part)
+            if index%2:
+                run.bold = True
+    if markdown and not any(text.strip() for style,text in expected if style!="Title"):
+        raise ValueError("只有标题，未收到可写入的 Word 正文")
+    stream = BytesIO()
+    doc.save(stream)
+    return stream.getvalue(),expected
 
 
 def report_records(records):

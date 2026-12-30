@@ -6,7 +6,7 @@ import re
 from time import monotonic
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .model import ModelError
 from .isolation import run_reviewed
@@ -49,11 +49,56 @@ class SkillFailure(Denied):
         self.tests = tests or []
 
 
+def example_types(goal):
+    """Only bind explicitly specified JSON types. Leave ambiguous inputs unconstrained."""
+    types = {"整数":int,"数字":float,"数值":float,"布尔值":bool,"字符串":str,"对象":dict}
+    compact = re.sub(r"\s+","",goal.lower())
+    fields = {}
+    for name,marker in (("input",r"输入|接收|传入"),("expected",r"返回|输出")):
+        match = re.search(r"(?:"+marker+r")(?:值|参数)?(?:类型)?(?:为|是|[:：])?(?:一个|单个)?(?:json)?"
+                          r"([^，。；,;！？!?]{1,22})(?=[，。；,;！？!?]|$)",compact)
+        if not match:
+            continue
+        phrase = match[1]
+        if phrase in types:
+            fields[name] = TypeAdapter(types[phrase])
+        elif name=="expected" and re.fullmatch(r"(?:数组|列表|字符串)?(?:的)?(?:元素)?(?:个数|数量|总数|长度)",phrase):
+            fields[name] = TypeAdapter(int)
+        elif array := re.fullmatch(r"(?:(整数|数字|数值|布尔值|字符串)(?:组成的|的)?)?(?:数组|列表)",phrase):
+            fields[name] = TypeAdapter(list[types.get(array[1],object)])
+    return fields
+
+
+def generation_schema(schema,goal,expression_rule):
+    result = schema.model_json_schema()
+    result["properties"]["code"]["description"] = expression_rule
+    if schema is Proposal:
+        properties = result["$defs"]["Example"]["properties"]
+        for name,adapter in example_types(goal).items():
+            properties[name].update(adapter.json_schema())
+    return result
+
+
+def candidate_source(code):
+    """Only wrap a whole expression. Never extract a fragment from a rejected program."""
+    expression = code.strip()
+    try:
+        ast.parse(expression,mode="eval")
+    except (SyntaxError,ValueError,RecursionError):
+        # Older models return complete functions. Audit those without editing them.
+        return code
+    return "def run(data):\n    return ("+expression+")"
+
+
 def audit(source):
+    if len(source)>5000:
+        raise Denied("代码审核失败，完整函数超过 5000 个字符")
     try:
         program = ast.parse(source)
     except SyntaxError as error:
         raise Denied(f"代码审核失败，第 {error.lineno} 行语法错误") from None
+    except (ValueError,RecursionError):
+        raise Denied("代码审核失败，源码无效或嵌套过深") from None
     body = program.body
     if len(body)!=1 or not isinstance(body[0],ast.FunctionDef):
         raise Denied("技能必须只定义 run(data) 函数")
@@ -61,7 +106,7 @@ def audit(source):
     args = fn.args
     if (fn.name!="run" or fn.decorator_list or fn.returns or [arg.arg for arg in args.args]!=["data"] or
             args.args[0].annotation or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or
-            args.defaults or len(fn.body)!=1 or not isinstance(fn.body[0],ast.Return)):
+            args.defaults or len(fn.body)!=1 or not isinstance(fn.body[0],ast.Return) or fn.body[0].value is None):
         raise Denied("run(data) 必须只有一条 return 表达式")
     expression = ast.Expression(fn.body[0].value)
     nodes = list(ast.walk(expression))
@@ -123,6 +168,15 @@ def test_package(body,checkpoint=lambda:None,report=lambda _:None):
         audit(body["code"])
     except Denied as error:
         raise SkillFailure("code",str(error)) from error
+    # The provider can ignore its schema. Reject a wrong type without rewriting any frozen test.
+    for name,adapter in example_types(body.get("goal","")).items():
+        for index,case in enumerate(body["tests"],1):
+            try:
+                adapter.validate_python(case.get(name),strict=True)
+            except ValidationError as error:
+                expected = json.dumps(adapter.json_schema(),ensure_ascii=False)
+                raise SkillFailure("rules",f"测试用例 {index} 的 {name} 类型不符，要求 {expected}，"
+                                   f"收到 {type(case.get(name)).__name__}，请检查原始测试样例") from error
     try:
         keys = [json_value(case["input"]) for case in body["tests"]]
         for case in body["tests"]:
@@ -211,10 +265,15 @@ class SkillStudio:
         profile = self.agent.models.coding
         functions = ", ".join(sorted(FUNCTIONS))
         methods = ", ".join(sorted(METHODS))
-        rules = (
-            "Use the exact interface def run(data): with one return expression. data is one JSON value "
+        expression_rule = (
+            "The code field must be ONE Python expression using the variable data. "
+            "The host adds the function signature and return statement. "
+            "Do not write def, return, type annotations, comments or multiple statements. "
+            'Example for sorting a list: {"code":"sorted(data)"}. ')
+        rules = (expression_rule+
+            "data is one JSON value "
             "(object, list, string, number, boolean or null). The return value must be JSON serializable. "
-            "Allowed: indexing/slices, literals, conditionals, comparisons, + - / //, builtins "
+            "Allowed: indexing/slices, literals, inline x if condition else y, comparisons, + - / //, builtins "
             +functions+" and methods "+methods+". Builtins and methods use positional arguments only. "
             "No imports, dependencies, comprehensions, assignment, multiply, modulo, filesystem, desktop, network or commands. "
             "The runtime provides no access to registered desktop/file tools. "
@@ -235,7 +294,7 @@ class SkillStudio:
                     if index>1:
                         prompt.pop("candidate")
                     instruction = ("Implement the user request from the beginning using the fixed tests. Previous code is known wrong. "
-                                   "Never copy failing behavior. Check each actual value against the expected value and return new code only. "
+                                   "Never copy failing behavior. Return only the code field with a corrected expression for all fixed inputs. "
                                    +rules)
                 else:
                     schema = Proposal
@@ -245,14 +304,15 @@ class SkillStudio:
                     if last:
                         prompt["previous_failure"] = last.get("error")
                     instruction = rules+(
-                        " Provide name, description, the Python function in code, dependencies as [], and "
-                        "2 to 4 named tests with different JSON inputs and explicit expected values. "
-                        "For example, a sum tool's test is {\"name\":\"sum three\",\"input\":[3,4,8],\"expected\":15}.")
+                        " Provide name, description, code, dependencies as [], and 2 to 4 named tests "
+                        "with different JSON inputs and explicit expected values. Match the user's input type exactly, "
+                        "e.g. pass lists as JSON arrays, never as quoted JSON strings.")
                 data = json.dumps(prompt,ensure_ascii=False,allow_nan=False).encode("utf-8","backslashreplace").decode("utf-8")
                 if len(data)+len(instruction)>profile.context_tokens*3:
                     raise SkillFailure("model","编程模型上下文不足以容纳完整代码和固定测试，请增加上下文或手动修改代码")
                 try:
-                    response = self.agent.models.request("coding",instruction,data,schema=schema.model_json_schema(),
+                    output_schema = generation_schema(schema,body["goal"],expression_rule)
+                    response = self.agent.models.request("coding",instruction,data,schema=output_schema,
                         external=self.agent.models.granted("coding",profile),profile_override=profile.model_copy(update={"tokens":budget,"temperature":max(profile.temperature,.15*index)}),
                         checkpoint=checkpoint,telemetry=telemetry,trace=attempt["model_calls"].append)
                 except Denied as error:
@@ -269,6 +329,7 @@ class SkillStudio:
                     messages = [(".".join(map(str,item["loc"])) or "响应根节点")+" "+item["msg"]
                                 for item in error.errors(include_input=False,include_context=False)]
                     raise SkillFailure("parse","模型输出结构错误："+ "；".join(messages)) from error
+                candidate["code"] = candidate_source(candidate["code"])
                 body.update(candidate)
                 if target:
                     body["name"] = target["name"]

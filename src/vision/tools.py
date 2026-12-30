@@ -60,6 +60,7 @@ class WordDraft(Arguments):
     target: str = Field(min_length=1,max_length=240,pattern=r"(?i)\.docx$")
     title: str = Field(default="",max_length=120)
     body: str = Field(default="",max_length=documents.WORD_BODY_LIMIT)
+    markdown: bool = False
 
 
 class Export(Arguments):
@@ -285,21 +286,8 @@ def publish_report(ctx,target_name,content,checked):
 def write_word(ctx,args):
     from docx import Document
 
-    title,body = (documents.clean_xml_text(value).replace("\r\n","\n").replace("\r","\n")
-                  for value in (args.title,args.body))
-    document = Document()
-    expected = []
-    if title:
-        document.add_heading(title,0)
-        expected.append(title)
-    if body:
-        for line in body.split("\n"):
-            document.add_paragraph(line)
-            expected.append(line)
-    stream = BytesIO()
-    document.save(stream)
-    content = stream.getvalue()
-    if [p.text for p in Document(BytesIO(content)).paragraphs]!=expected:
+    content,expected = documents.word_bytes(args.title,args.body,args.markdown)
+    if [(p.style.name,p.text) for p in Document(BytesIO(content)).paragraphs]!=expected:
         raise Conflict("Word 文档的标题或正文与已批准的内容不符")
     return publish_report(ctx,args.target,content,{"kind":"Word","verified":True})
 

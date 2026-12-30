@@ -180,11 +180,15 @@ def safe_stem(text, fallback):
         return fallback
     return name
 
-def managed_workspace(cid,limit):
+def managed_directory(cid):
     if re.fullmatch(r"[0-9a-f]{32}",cid) is None:
         raise Denied("会话目录标识无效")
     local = Path(os.environ.get("LOCALAPPDATA",Path.home()))
-    directory = local/"VisionAgent"/"Attachments"/cid
+    return local/"VisionAgent"/"Attachments"/cid
+
+
+def managed_workspace(cid,limit):
+    directory = managed_directory(cid)
     for parent in [*reversed(directory.parents),directory]:
         plain(parent)
     directory.mkdir(parents=True,exist_ok=True)

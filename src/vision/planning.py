@@ -1,6 +1,7 @@
 """Compose registered skill stages from authorized metadata."""
 from . import documents, processing
 from .media import IMAGE_SUFFIXES as IMAGES, MAX_IMAGES
+from .policy import redact
 from .tools import step
 from .workspace import Denied, safe_stem, snapshot
 
@@ -81,8 +82,14 @@ def read(plan):
 
 def create_word(plan):
     target = "VisionAgent-results/"+plan.ctx.task+"/Word 文档.docx"
-    args = {"target":target,"title":plan.spec.get("word_title",""),"body":plan.spec.get("word_body","")}
-    plan.add("create_word","write_word",args,"创建 Word 文档"+(" · "+args["title"] if args["title"] else ""))
+    args = {"target":target,"title":plan.spec.get("word_title",""),"body":plan.spec.get("word_body",""),
+            "markdown":plan.spec.get("word_markdown",False)}
+    label = "新建 Word 文档"
+    if args["title"]:
+        label += " · "+redact(args["title"])
+    if args["body"]:
+        label += f"（正文 {len(args['body'])} 字符）"
+    plan.add("create_word","write_word",args,label)
 
 
 def desktop_apps(plan):

@@ -143,6 +143,56 @@ class LiveAcceptance(unittest.TestCase):
         report = Document(self.root/task["artifacts"][0])
         self.assertEqual("\n".join(p.text for p in report.paragraphs),answer)
 
+    def test_topic_to_word_without_input_files(self):
+        """The model writes the article. File instructions must not become a Word tutorial."""
+        unrelated = self.root/"无关材料.txt"
+        unrelated.write_text("Unrelated sample 91346",encoding="utf8")
+        for prompt in ("生成ai知识放到word文档里","生成介绍ai的文档","生成介绍ai的word文档",
+                       "介绍transformer生成文档"):
+            with self.subTest(prompt=prompt):
+                turn,_ = self.ask(prompt,expected=["write_word"])
+                calls = [m for m in turn["models"] if m["status"]!="running"]
+                self.assertEqual([m["role"] for m in calls],["text"])
+                self.assertEqual(calls[0]["status"],"completed")
+                self.assertFalse(turn["files"])
+                task = turn["task"]
+                self.assertTrue(task["steps"][0]["verified"])
+                self.assertEqual(len(task["artifacts"]),1)
+                doc = Document(self.root/task["artifacts"][0])
+                text = "\n".join(p.text for p in doc.paragraphs)
+                self.assertGreater(len(text),80)
+                self.assertNotRegex(text,r"(?i)word|91346|生成文档")
+                if "transformer" in prompt:
+                    self.assertIn("自注意力",text)
+                else:
+                    self.assertIn("人工智能",text)
+                print("Word 已核对",len(text),"字符",text[:55],flush=True)
+
+    def test_complete_ai_reply_to_word(self):
+        _,answer = self.ask("介绍一下人工智能的定义和两个生活中的应用。请用中文纯文本，不用标题或列表。")
+        self.assertIn("人工智能",answer)
+        follow,_ = self.ask("放到word文档里",expected=["write_word"])
+        task = follow["task"]
+        self.assertFalse(follow.get("models") or task.get("models"))
+        self.assertEqual(task["steps"][0]["args"]["body"],answer)
+        self.assertTrue(task["steps"][0]["verified"])
+        text = "\n".join(p.text for p in Document(self.root/task["artifacts"][0]).paragraphs)
+        self.assertIn("人工智能",text)
+        self.assertGreater(len(text),80)
+
+    def test_plain_topic_in_granted_workspace_then_export(self):
+        turn,answer = self.ask("生成 AI 知识，用两段话讲解人工智能的定义与应用")
+        self.assertEqual(turn["route"],"直接回答")
+        self.assertNotIn("task",turn)
+        self.assertIn("人工智能",answer)
+        follow,_ = self.ask("生成word文档",expected=["write_word"])
+        self.assertFalse(follow.get("models"))
+        step = follow["task"]["steps"][0]
+        self.assertEqual(step["args"]["body"],answer)
+        self.assertTrue(step["verified"])
+        doc = Document(self.root/follow["task"]["artifacts"][0])
+        self.assertIn("人工智能","\n".join(p.text for p in doc.paragraphs))
+
     def test_image_only(self):
         _,answer = self.ask("",["图一.png"],["describe_image"])
         self.assertRegex(answer,"红|2026|VISION")
